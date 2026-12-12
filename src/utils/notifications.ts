@@ -530,6 +530,7 @@ export async function updatePushPreferences(params: {
   vibration?: boolean;
   stayInChat?: boolean;
   openChatOnLaunch?: boolean;
+  versityMode?: boolean;
 }) {
   if (isNativeAndroid()) {
     syncNativeNotificationConfig(params);

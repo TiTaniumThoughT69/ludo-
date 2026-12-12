@@ -32,6 +32,7 @@ interface StoredNotifConfig {
   vibration?: boolean;
   stayInChat?: boolean;
   openChatOnLaunch?: boolean;
+  versityMode?: boolean;
 }
 
 function readStoredNotifConfig(): StoredNotifConfig {
@@ -264,7 +265,7 @@ export default function App() {
     notifCfg.vibration,
   ]);
 
-  // Direct-open Private Chat on APK only (strictly OFF by default; Web ALWAYS stays discreet & returns to Home)
+  // Direct-open Private Chat on APK (via stayInChat/openChatOnLaunch) or on Web (via Versity Mode; OFF by default)
   useEffect(() => {
     const enterChatIfUnlocked = () => {
       setGlobalAlert(null);
@@ -285,19 +286,24 @@ export default function App() {
       const pendingNative = consumeNativePendingOpenChat();
 
       const params = new URLSearchParams(window.location.search);
-      if (params.has('openChat')) {
+      const hasOpenChatParam = params.has('openChat');
+      if (hasOpenChatParam) {
         params.delete('openChat');
         const nextQs = params.toString();
         const nextUrl = `${window.location.pathname}${nextQs ? `?${nextQs}` : ''}${window.location.hash}`;
         window.history.replaceState({}, '', nextUrl);
       }
 
-      // Strictly APK-only: web browsers always stay on Ludo Home until manual secret hold
+      const cfg = readStoredNotifConfig();
+
       if (!isNativeAndroid()) {
+        // Web-only Versity Mode combines both Stay in Chat & Direct Open + Direct Open Chat on App Launch
+        if (cfg.versityMode) {
+          enterChatIfUnlocked();
+        }
         return;
       }
 
-      const cfg = readStoredNotifConfig();
       const shouldOpenFromLaunch = !fromNotificationEvent && Boolean(cfg.openChatOnLaunch);
       const shouldOpenFromNotif =
         (fromNotificationEvent || pendingNative) && Boolean(cfg.stayInChat);
@@ -337,14 +343,16 @@ export default function App() {
     };
   }, []);
 
-  // Return to Ludo Star Home on background/exit when Private Chat is open (on APK unless stayInChat/openChatOnLaunch is ON)
+  // Return to Ludo Star Home on background/exit when Private Chat is open (unless APK stayInChat/openChatOnLaunch or Web Versity Mode is ON)
   useEffect(() => {
     const returnToHome = () => {
+      const cfg = readStoredNotifConfig();
       if (isNativeAndroid()) {
-        const cfg = readStoredNotifConfig();
         if (cfg.stayInChat || cfg.openChatOnLaunch) {
           return;
         }
+      } else if (cfg.versityMode) {
+        return;
       }
       setShowPinGate(false);
       if (screenRef.current === 'private_chat') {

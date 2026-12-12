@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Ghost,
+  GraduationCap,
   Image as ImageIcon,
   KeyRound,
   Loader2,
@@ -1373,6 +1374,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [openChatOnLaunch, setOpenChatOnLaunch] = useState<boolean>(
     () => isNativeAndroid() && Boolean(saved.openChatOnLaunch)
   );
+  // Strictly OFF by default & Web-only — combines Stay in Chat & Direct Open + Direct Open Chat on App Launch
+  const [versityMode, setVersityMode] = useState<boolean>(
+    () => !isNativeAndroid() && Boolean(saved.versityMode)
+  );
   const [notifStatusMsg, setNotifStatusMsg] = useState<string | null>(null);
   const [nativeStatus, setNativeStatus] = useState(() => getNativeBackgroundStatus());
   const [inAppAlert, setInAppAlert] = useState<InAppAlertPayload | null>(null);
@@ -1512,6 +1517,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         notifyOnline,
         stayInChat: isNativeAndroid() ? stayInChat : false,
         openChatOnLaunch: isNativeAndroid() ? openChatOnLaunch : false,
+        versityMode: !isNativeAndroid() ? versityMode : false,
       })
     );
     window.dispatchEvent(new Event('ludostar:prefs-updated'));
@@ -1544,6 +1550,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     notifyOnline,
     stayInChat,
     openChatOnLaunch,
+    versityMode,
   ]);
 
   // Auto-restore last joined channel on app reopen (no login required)
@@ -3887,6 +3894,34 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 </button>
               </div>
 
+              {/* Web-Only Versity Mode (Combines Stay in Chat & Direct Open + Direct Open Chat on App Launch) */}
+              {!nativeStatus.isAndroid && (
+                <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
+                  <div className="flex items-center gap-2 pr-2">
+                    <GraduationCap className="w-4 h-4 text-cyan-300 shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold">Versity Mode</div>
+                      <div className="text-[10px] text-slate-400">
+                        Keep chat open, skip Home on reopen &amp; open directly from notifications
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !versityMode;
+                      setVersityMode(next);
+                      void updatePushPreferences({ guestId: effectiveGuestId, versityMode: next });
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+                      versityMode ? 'bg-cyan-400 text-slate-950' : 'bg-white/10 text-slate-300'
+                    }`}
+                  >
+                    {versityMode ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              )}
+
               {/* APK-Only Direct Chat Controls (Strictly OFF by default; hidden on Web) */}
               {nativeStatus.isAndroid && (
                 <>
@@ -4236,6 +4271,33 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   {pinRequired ? 'On' : 'Off'}
                 </span>
               </button>
+
+              {!nativeStatus.isAndroid && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-[#161616] border border-white/10 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <GraduationCap className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-white">Versity Mode</div>
+                      <div className="text-[10px] text-slate-400 leading-tight">
+                        Keep chat open, skip Home on launch &amp; open directly on notification tap
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !versityMode;
+                      setVersityMode(next);
+                      void updatePushPreferences({ guestId: effectiveGuestId, versityMode: next });
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+                      versityMode ? 'bg-cyan-400 text-slate-950' : 'bg-white/10 text-slate-300'
+                    }`}
+                  >
+                    {versityMode ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              )}
 
               {nativeStatus.isAndroid && (
                 <>
