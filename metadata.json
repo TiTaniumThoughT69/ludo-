@@ -1,0 +1,11 @@
+{
+  "name": "Remix Remix Remix Ludo Star",
+  "description": "Ludo Star board game with offline, bot, and multiplayer matches, plus a hidden PIN-protected private chat featuring vanish mode, Snapchat-style camera, live online/offline presence, and background notifications.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

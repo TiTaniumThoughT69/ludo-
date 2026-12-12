@@ -1,0 +1,137 @@
+name: Build Ludo Star Android APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Optional live backend URL (e.g. https://your-app.run.app) for online Ludo, Chat & Push inside APK'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Android SDK
+        shell: bash
+        run: |
+          set -e
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            SDK_DIR="$HOME/android-sdk"
+            mkdir -p "$SDK_DIR"
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+          run_sdk() {
+            if [ ! -w "$SDK_DIR" ] && command -v sudo >/dev/null 2>&1; then
+              sudo -E env "PATH=$PATH" "$@"
+            else
+              "$@"
+            fi
+          }
+
+          if [ ! -d "$SDK_DIR/platforms/android-35" ] || [ ! -d "$SDK_DIR/build-tools/35.0.0" ] || [ ! -f "$SDK_DIR/licenses/android-sdk-license" ]; then
+            SDKMANAGER=""
+            for candidate in \
+              "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+              "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
+              $(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -name sdkmanager 2>/dev/null | head -n 1); do
+              if [ -x "$candidate" ]; then
+                SDKMANAGER="$candidate"
+                break
+              fi
+            done
+
+            if [ -z "$SDKMANAGER" ]; then
+              echo "Downloading Android command-line tools..."
+              run_sdk mkdir -p "$SDK_DIR/cmdline-tools"
+              curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+              rm -rf /tmp/cmdline-extract
+              unzip -q -o /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
+              run_sdk rm -rf "$SDK_DIR/cmdline-tools/latest"
+              run_sdk mv /tmp/cmdline-extract/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
+              rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract
+              SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+            fi
+
+            echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+            yes | run_sdk "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+            run_sdk "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          else
+            echo "Using pre-installed Android SDK at $SDK_DIR (android-35 & build-tools 35.0.0 ready)."
+          fi
+
+      - name: Ensure ImageMagick is available for icon sizing
+        run: |
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y imagemagick
+          fi
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund --legacy-peer-deps
+
+      - name: Typecheck TypeScript
+        run: npm run lint
+
+      - name: Build web assets
+        env:
+          VITE_SERVER_URL: ${{ github.event.inputs.server_url || vars.SERVER_URL || '' }}
+        run: npm run build
+
+      - name: Add and configure Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          node scripts/configure-android.mjs
+          printf "sdk.dir=%s\n" "$ANDROID_HOME" > android/local.properties
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK filename
+        run: |
+          mkdir -p release-apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-apk/LudoStar.apk
+
+      - name: Upload LudoStar.apk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LudoStar-APK
+          path: release-apk/LudoStar.apk
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-apk/LudoStar.apk

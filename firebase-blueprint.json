@@ -1,0 +1,392 @@
+{
+  "entities": {
+    "Channel": {
+      "title": "Channel",
+      "description": "Group chat channel header with a strict maximum of 3 members and no login required.",
+      "type": "object",
+      "properties": {
+        "channelCode": {
+          "type": "string",
+          "description": "Normalized uppercase channel code.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Device guest ID of the user who created the channel.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Bounded array of member guest IDs (max 3)."
+        },
+        "vanishMode": {
+          "type": "boolean",
+          "description": "Whether vanish mode is enabled for the channel."
+        },
+        "vanishTimerSec": {
+          "type": "integer",
+          "description": "Vanish timer duration in seconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when channel was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last channel state change."
+        }
+      },
+      "required": [
+        "channelCode",
+        "createdBy",
+        "memberIds",
+        "vanishMode",
+        "vanishTimerSec",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChannelMember": {
+      "title": "ChannelMember",
+      "description": "Nickname and live presence metadata for a member inside a group channel.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Member guest ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelCode": {
+          "type": "string",
+          "description": "Channel code this member belongs to.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "guestName": {
+          "type": "string",
+          "description": "Member nickname displayed in chat.",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "online": {
+          "type": "boolean",
+          "description": "Whether the member is currently active in chat."
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the member joined."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last seen presence."
+        },
+        "typingUntilMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds until which the member is actively typing."
+        }
+      },
+      "required": ["id", "channelCode", "guestName", "online", "joinedAt", "lastSeenAt"]
+    },
+    "ChannelMessage": {
+      "title": "ChannelMessage",
+      "description": "Persisted group chat message stored inside a channel in Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique message UUID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelCode": {
+          "type": "string",
+          "description": "Channel code this message belongs to.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "senderId": {
+          "type": "string",
+          "description": "Device guest ID of the sender.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Sender nickname.",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "type": {
+          "type": "string",
+          "enum": ["text", "photo", "video", "voice"],
+          "description": "Message content type."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Text body for text messages."
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "URL or firestore://media/<id> reference for photos, videos, or voice notes."
+        },
+        "mediaId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Media UUID."
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Media MIME type."
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional media caption."
+        },
+        "durationSec": {
+          "type": "integer",
+          "description": "Duration in seconds for voice or video messages."
+        },
+        "replyTo": {
+          "type": "object",
+          "description": "Optional quoted message metadata when replying to a specific message."
+        },
+        "vanish": {
+          "type": "boolean",
+          "description": "Whether message is a vanish message."
+        },
+        "seenBy": {
+          "type": "array",
+          "description": "List of member IDs who saw this message (max 3)."
+        },
+        "createdAtMs": {
+          "type": "integer",
+          "description": "Client ordering epoch timestamp in milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when message was stored."
+        }
+      },
+      "required": [
+        "id",
+        "channelCode",
+        "senderId",
+        "senderName",
+        "type",
+        "vanish",
+        "seenBy",
+        "createdAtMs",
+        "createdAt"
+      ]
+    },
+    "ChannelMedia": {
+      "title": "ChannelMedia",
+      "description": "Metadata for chunked photo, video, or voice media stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Total number of base64 chunks (1..30)."
+        },
+        "totalBytes": {
+          "type": "integer",
+          "description": "Total media byte size."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "channelCode", "senderId", "mimeType", "chunkCount", "totalBytes", "createdAt"]
+    },
+    "ChannelMediaChunk": {
+      "title": "ChannelMediaChunk",
+      "description": "Single base64 chunk of a photo, video, or voice attachment.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk order index."
+        },
+        "channelCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 750000
+        }
+      },
+      "required": ["index", "channelCode", "mediaId", "data"]
+    },
+    "LudoRoom": {
+      "title": "LudoRoom",
+      "description": "Real-time online Ludo private table synced via Cloud Firestore (no external WebSocket server needed).",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerIds": {
+          "type": "array",
+          "description": "Bounded list of player IDs (1..4)."
+        },
+        "players": {
+          "type": "array",
+          "description": "List of player seat objects (playerId, playerName, color, avatarId)."
+        },
+        "tokens": {
+          "type": "object",
+          "description": "Native map of red/green/yellow/blue 4-token progress arrays."
+        },
+        "turnIndex": {
+          "type": "integer",
+          "description": "Current turn seat index (0..10)."
+        },
+        "diceValue": {
+          "type": "integer",
+          "description": "Current dice roll value (1..6)."
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["roll", "move", "gameover"]
+        },
+        "movableTokens": {
+          "type": "array",
+          "description": "Token indices eligible to move on the current turn (max 4)."
+        },
+        "winner": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "bubbleText": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "bubbleColor": {
+          "type": "string",
+          "enum": ["red", "green", "yellow", "blue"]
+        },
+        "bubbleSenderId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "bubbleTs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "createdBy",
+        "playerIds",
+        "players",
+        "tokens",
+        "turnIndex",
+        "diceValue",
+        "phase",
+        "movableTokens",
+        "winner",
+        "bubbleText",
+        "bubbleColor",
+        "bubbleSenderId",
+        "bubbleTs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/channels/{channelCode}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Group chat channels capped at 3 members, accessible by exact channel code with nickname-only entry."
+    },
+    "/channels/{channelCode}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/ChannelMember" },
+      "description": "Member nicknames and live presence inside a group channel."
+    },
+    "/channels/{channelCode}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChannelMessage" },
+      "description": "Persisted messages inside a group channel."
+    },
+    "/channels/{channelCode}/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/ChannelMedia" },
+      "description": "Chunked media attachment headers inside a group channel."
+    },
+    "/channels/{channelCode}/media/{mediaId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ChannelMediaChunk" },
+      "description": "Individual base64 chunks of a media attachment."
+    },
+    "/ludoRooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/LudoRoom" },
+      "description": "Real-time multiplayer Ludo private tables capped at 4 players, synced via Firestore."
+    }
+  }
+}

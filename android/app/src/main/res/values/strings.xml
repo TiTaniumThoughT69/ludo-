@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Ludo Star</string>
+    <string name="title_activity_main">Ludo Star</string>
+    <string name="package_name">com.ludostar.app</string>
+    <string name="custom_url_scheme">com.ludostar.app</string>
+</resources>
