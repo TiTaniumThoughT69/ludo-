@@ -14,7 +14,7 @@ interface LoginScreenProps {
   onSecretHoldComplete: () => void;
 }
 
-const HOLD_DURATION_MS = 3000;
+const HOLD_DURATION_MS = 1400;
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   profile,
@@ -34,7 +34,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [ludoCodeInput, setLudoCodeInput] = useState('');
   const [shakeAgree, setShakeAgree] = useState(false);
 
-  // Invisible 3-second secret hold timer on "OR" (no visible ring/indicator)
+  // Invisible 1.4-second secret hold timer on "OR" (no visible ring/indicator)
   const holdTimerRef = useRef<number | null>(null);
 
   const cancelHold = () => {
@@ -129,7 +129,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           Login
         </button>
 
-        {/* OR Divider — Invisible 3-second Secret Hold Trigger */}
+        {/* OR Divider — Invisible 1.4-second Secret Hold Trigger */}
         <div className="w-[238px] min-[380px]:w-[264px] flex items-center gap-3 my-0.5">
           <div className="flex-1 h-[1.5px] bg-white/45 rounded-full" />
           <button

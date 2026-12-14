@@ -44,12 +44,24 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
     Math.random().toString(36).substring(2, 8).toUpperCase()
   );
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = React.useRef<number | null>(null);
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
+  React.useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
   const notifyToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 2600);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
   };
 
   const handleClaimOffer = () => {

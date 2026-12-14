@@ -8,7 +8,8 @@ const appDir = path.join(androidDir, 'app');
 const mainDir = path.join(appDir, 'src', 'main');
 const manifestPath = path.join(mainDir, 'AndroidManifest.xml');
 const resDir = path.join(mainDir, 'res');
-const javaPkgDir = path.join(mainDir, 'java', 'com', 'ludostar', 'app');
+const javaPkgDir = path.join(mainDir, 'java', 'com', 'ludostar2', 'app');
+const legacyJavaDir = path.join(mainDir, 'java', 'com', 'ludostar');
 
 if (!fs.existsSync(manifestPath)) {
   console.error('Android project not found. Run "npx cap add android" first.');
@@ -113,9 +114,14 @@ const bootReceiverDecl = `        <receiver
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="com.ludostar.app.RESTART_NOTIF_SERVICE" />
+                <action android:name="com.ludostar2.app.RESTART_NOTIF_SERVICE" />
             </intent-filter>
         </receiver>`;
+
+manifest = manifest.replace(
+  /com\.ludostar\.app\.RESTART_NOTIF_SERVICE/g,
+  'com.ludostar2.app.RESTART_NOTIF_SERVICE'
+);
 
 if (!manifest.includes('android:name=".LudoStarNotificationService"')) {
   manifest = manifest.replace('    </application>', `${bgServiceDecl}\n\n    </application>`);
@@ -130,7 +136,7 @@ if (!manifest.includes('android:name=".BootReceiver"')) {
 fs.writeFileSync(manifestPath, manifest, 'utf-8');
 console.log('Updated AndroidManifest.xml permissions, network security config, 24/7 background services, and portrait orientation.');
 
-// 1b. Write res/xml/network_security_config.xml allowing cleartext strictly for loopback 127.0.0.1/localhost
+// 1b. Write res/xml/network_security_config.xml & res/xml/file_paths.xml
 const xmlDir = path.join(resDir, 'xml');
 if (!fs.existsSync(xmlDir)) fs.mkdirSync(xmlDir, { recursive: true });
 fs.writeFileSync(
@@ -145,11 +151,27 @@ fs.writeFileSync(
 `,
   'utf-8'
 );
+fs.writeFileSync(
+  path.join(xmlDir, 'file_paths.xml'),
+  `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="my_images" path="." />
+    <cache-path name="my_cache_images" path="." />
+    <cache-path name="chat_media" path="chat_media/" />
+</paths>
+`,
+  'utf-8'
+);
 
-// 1c. Ensure Media3 ExoPlayer dependencies are configured in android/app/build.gradle
+// 1c. Ensure Media3 ExoPlayer dependencies and Ludo Star 2 applicationId are configured in android/app/build.gradle
 const appBuildGradlePath = path.join(appDir, 'build.gradle');
 if (fs.existsSync(appBuildGradlePath)) {
   let appGradle = fs.readFileSync(appBuildGradlePath, 'utf-8');
+  let gradleChanged = false;
+  if (appGradle.includes('com.ludostar.app')) {
+    appGradle = appGradle.replace(/com\.ludostar\.app/g, 'com.ludostar2.app');
+    gradleChanged = true;
+  }
   const media3Deps = [
     'implementation "androidx.media3:media3-exoplayer:1.5.1"',
     'implementation "androidx.media3:media3-ui:1.5.1"',
@@ -162,11 +184,30 @@ if (fs.existsSync(appBuildGradlePath)) {
         depAnchor,
         `${depAnchor}\n    ${missingMedia3.join('\n    ')}`
       );
-      fs.writeFileSync(appBuildGradlePath, appGradle, 'utf-8');
+      gradleChanged = true;
       console.log('Added Media3 ExoPlayer dependencies to android/app/build.gradle.');
     }
   }
+  if (gradleChanged) {
+    fs.writeFileSync(appBuildGradlePath, appGradle, 'utf-8');
+  }
 }
+
+// 1d. Ensure res/values/strings.xml reflects Ludo Star 2 & com.ludostar2.app
+const stringsXmlPath = path.join(resDir, 'values', 'strings.xml');
+fs.mkdirSync(path.dirname(stringsXmlPath), { recursive: true });
+fs.writeFileSync(
+  stringsXmlPath,
+  `<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Ludo Star 2</string>
+    <string name="title_activity_main">Ludo Star 2</string>
+    <string name="package_name">com.ludostar2.app</string>
+    <string name="custom_url_scheme">com.ludostar2.app</string>
+</resources>
+`,
+  'utf-8'
+);
 
 // 2. Write crisp monochrome white notification status bar icon (ic_stat_ludo.xml)
 const drawableDir = path.join(resDir, 'drawable');
@@ -186,12 +227,15 @@ fs.writeFileSync(
   'utf-8'
 );
 
+if (fs.existsSync(legacyJavaDir)) {
+  fs.rmSync(legacyJavaDir, { recursive: true, force: true });
+}
 if (!fs.existsSync(javaPkgDir)) {
   fs.mkdirSync(javaPkgDir, { recursive: true });
 }
 
 // 3. Write LudoStarNotificationService.java (24/7 Sticky Background Firestore Alert Service)
-const notifServiceSource = `package com.ludostar.app;
+const notifServiceSource = `package com.ludostar2.app;
 
 import android.app.AlarmManager;
 import android.app.Notification;
@@ -233,9 +277,13 @@ public class LudoStarNotificationService extends Service {
     public static final String CHANNEL_BG_SYNC = "ludo_bg_sync";
     public static final String CHANNEL_ALERTS = "ludo_chat_alerts";
     private static final int FG_NOTIFICATION_ID = 7001;
-    private static final long POLL_INTERVAL_MS = 4500L;
+    private static final long POLL_INTERVAL_MS = 25000L;
+    private static final String KEY_QUOTA_BACKOFF_UNTIL = "quota_backoff_until_ms";
+    private static final long QUOTA_BACKOFF_MS = 30L * 60L * 1000L;
 
     public static volatile boolean isRunning = false;
+
+    private static class QuotaExceededException extends Exception {}
 
     private final AtomicBoolean keepPolling = new AtomicBoolean(false);
     private Thread pollThread;
@@ -315,7 +363,7 @@ public class LudoStarNotificationService extends Service {
 
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_BG_SYNC)
                 .setSmallIcon(R.drawable.ic_stat_ludo)
-                .setContentTitle("Ludo Star")
+                .setContentTitle("Ludo Star 2")
                 .setContentText("Live alerts active")
                 .setOngoing(true)
                 .setSilent(true)
@@ -344,7 +392,7 @@ public class LudoStarNotificationService extends Service {
             int tick = 0;
             while (keepPolling.get()) {
                 try {
-                    boolean checkMembers = (tick % 2 == 0);
+                    boolean checkMembers = (tick % 4 == 0);
                     boolean shouldContinue = pollOnce(getApplicationContext(), checkMembers);
                     if (!shouldContinue) {
                         stopSelf();
@@ -504,65 +552,64 @@ public class LudoStarNotificationService extends Service {
         boolean vibration = cfg.optBoolean("vibration", true);
         boolean notifyOnline = cfg.optBoolean("notifyOnline", true);
 
-        List<String> channels = new ArrayList<>();
-        String activeCode = cfg.optString("channelCode", "").trim();
-        if (!activeCode.isEmpty()) {
-            channels.add(activeCode);
-        }
-        JSONArray savedArr = cfg.optJSONArray("savedChannels");
-        if (savedArr != null) {
-            for (int i = 0; i < savedArr.length() && channels.size() < 4; i++) {
-                String c = savedArr.optString(i, "").trim();
-                if (!c.isEmpty() && !channels.contains(c)) {
-                    channels.add(c);
-                }
-            }
-        }
-        if (channels.isEmpty()) {
+        if (MainActivity.isAppInForeground) {
             return true;
         }
 
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        boolean userViewingChatNow = MainActivity.isAppInForeground && MainActivity.isChatScreenVisible;
+        long backoffUntil = prefs.getLong(KEY_QUOTA_BACKOFF_UNTIL, 0L);
+        if (System.currentTimeMillis() < backoffUntil) {
+            return true;
+        }
 
-        for (String channelCode : channels) {
-            seedChannelTimestampIfMissing(ctx, channelCode);
-            long lastSeenTs = prefs.getLong("last_msg_ts_" + channelCode, System.currentTimeMillis());
+        String targetChannel = cfg.optString("channelCode", "").trim();
+        if (targetChannel.isEmpty()) {
+            JSONArray savedArr = cfg.optJSONArray("savedChannels");
+            if (savedArr != null && savedArr.length() > 0) {
+                targetChannel = savedArr.optString(0, "").trim();
+            }
+        }
+        if (targetChannel.isEmpty()) {
+            return true;
+        }
 
-            try {
-                pollChannelMessages(
+        seedChannelTimestampIfMissing(ctx, targetChannel);
+        long lastSeenTs = prefs.getLong("last_msg_ts_" + targetChannel, System.currentTimeMillis());
+
+        try {
+            pollChannelMessages(
+                    ctx,
+                    prefs,
+                    projectId,
+                    databaseId,
+                    apiKey,
+                    targetChannel,
+                    guestId,
+                    lastSeenTs,
+                    panelNotif,
+                    chatPreview,
+                    discreetMode,
+                    vibration
+            );
+
+            if (checkMembers && notifyOnline) {
+                pollChannelMembers(
                         ctx,
-                        prefs,
                         projectId,
                         databaseId,
                         apiKey,
-                        channelCode,
+                        targetChannel,
                         guestId,
-                        lastSeenTs,
-                        panelNotif && !userViewingChatNow,
-                        chatPreview,
+                        panelNotif,
                         discreetMode,
                         vibration
                 );
-            } catch (Throwable ignored) {
             }
-
-            if (checkMembers && notifyOnline) {
-                try {
-                    pollChannelMembers(
-                            ctx,
-                            projectId,
-                            databaseId,
-                            apiKey,
-                            channelCode,
-                            guestId,
-                            panelNotif && !userViewingChatNow,
-                            discreetMode,
-                            vibration
-                    );
-                } catch (Throwable ignored) {
-                }
-            }
+        } catch (QuotaExceededException qex) {
+            prefs.edit()
+                    .putLong(KEY_QUOTA_BACKOFF_UNTIL, System.currentTimeMillis() + QUOTA_BACKOFF_MS)
+                    .apply();
+        } catch (Throwable ignored) {
         }
 
         return true;
@@ -589,17 +636,28 @@ public class LudoStarNotificationService extends Service {
                 + projectId + "/databases/" + encodedDb
                 + "/documents/channels/" + encodedCode + ":runQuery?key=" + encodedKey;
 
+        String initKey = "init_" + channelCode;
+        boolean initialized = prefs.getBoolean(initKey, false);
+
         JSONObject queryRoot = new JSONObject();
         JSONObject structuredQuery = new JSONObject();
         JSONArray fromArr = new JSONArray();
         fromArr.put(new JSONObject().put("collectionId", "messages"));
         structuredQuery.put("from", fromArr);
+        if (initialized) {
+            long querySinceTs = Math.max(0L, lastSeenTs - 120_000L);
+            JSONObject fieldFilter = new JSONObject()
+                    .put("field", new JSONObject().put("fieldPath", "createdAtMs"))
+                    .put("op", "GREATER_THAN")
+                    .put("value", new JSONObject().put("integerValue", String.valueOf(querySinceTs)));
+            structuredQuery.put("where", new JSONObject().put("fieldFilter", fieldFilter));
+        }
         JSONArray orderArr = new JSONArray();
         orderArr.put(new JSONObject()
                 .put("field", new JSONObject().put("fieldPath", "createdAtMs"))
                 .put("direction", "DESCENDING"));
         structuredQuery.put("orderBy", orderArr);
-        structuredQuery.put("limit", 10);
+        structuredQuery.put("limit", 5);
         queryRoot.put("structuredQuery", structuredQuery);
         String bodyJson = queryRoot.toString();
 
@@ -610,9 +668,7 @@ public class LudoStarNotificationService extends Service {
         long maxTs = lastSeenTs;
         List<JSONObject> newIncoming = new ArrayList<>();
 
-        String initKey = "init_" + channelCode;
         String seenKey = "seen_ids_" + channelCode;
-        boolean initialized = prefs.getBoolean(initKey, false);
 
         List<String> persistedSeenList = new ArrayList<>();
         Set<String> persistedSeenSet = new HashSet<>();
@@ -715,7 +771,7 @@ public class LudoStarNotificationService extends Service {
             String title;
             String body;
             if (discreetMode) {
-                title = "Ludo Star";
+                title = "Ludo Star 2";
                 body = "Your bonus turn is ready! Tap to roll the dice.";
             } else if (!chatPreview) {
                 title = senderName;
@@ -760,7 +816,7 @@ public class LudoStarNotificationService extends Service {
         String encodedKey = URLEncoder.encode(apiKey, "UTF-8");
         String endpoint = "https://firestore.googleapis.com/v1/projects/"
                 + projectId + "/databases/" + encodedDb
-                + "/documents/channels/" + encodedCode + "/members?pageSize=10&key=" + encodedKey;
+                + "/documents/channels/" + encodedCode + "/members?pageSize=3&key=" + encodedKey;
 
         String resp = httpRequest("GET", endpoint, null);
         if (resp == null || resp.isEmpty()) return;
@@ -786,7 +842,7 @@ public class LudoStarNotificationService extends Service {
             memberOnlineCache.put(cacheKey, online);
 
             if (prev != null && !prev && online && allowSystemPopup) {
-                String title = discreetMode ? "Ludo Star" : memberName + " is online";
+                String title = discreetMode ? "Ludo Star 2" : memberName + " is online";
                 String body = discreetMode
                         ? "A friend joined the match table!"
                         : "Came online in chat";
@@ -814,6 +870,21 @@ public class LudoStarNotificationService extends Service {
             }
 
             int status = conn.getResponseCode();
+            if (status == 429 || status == 403) {
+                String errText = "";
+                try (InputStream es = conn.getErrorStream()) {
+                    if (es != null) {
+                        byte[] buf = new byte[512];
+                        int n = es.read(buf);
+                        if (n > 0) errText = new String(buf, 0, n, StandardCharsets.UTF_8);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (status == 429 || errText.contains("RESOURCE_EXHAUSTED") || errText.contains("Quota")) {
+                    throw new QuotaExceededException();
+                }
+                return null;
+            }
             if (status < 200 || status >= 300) {
                 return null;
             }
@@ -863,7 +934,7 @@ public class LudoStarNotificationService extends Service {
 fs.writeFileSync(path.join(javaPkgDir, 'LudoStarNotificationService.java'), notifServiceSource, 'utf-8');
 
 // 4. Write LudoStarSyncJobService.java (Resilient JobScheduler fallback for Android Doze / Boot)
-const jobServiceSource = `package com.ludostar.app;
+const jobServiceSource = `package com.ludostar2.app;
 
 import android.app.job.JobInfo;
 import android.app.job.JobParameters;
@@ -940,7 +1011,7 @@ public class LudoStarSyncJobService extends JobService {
 fs.writeFileSync(path.join(javaPkgDir, 'LudoStarSyncJobService.java'), jobServiceSource, 'utf-8');
 
 // 5. Write BootReceiver.java (Auto-resumes 24/7 alerts on boot, app update, or task swipe restart)
-const bootReceiverSource = `package com.ludostar.app;
+const bootReceiverSource = `package com.ludostar2.app;
 
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -949,7 +1020,7 @@ import androidx.core.content.ContextCompat;
 import org.json.JSONObject;
 
 public class BootReceiver extends BroadcastReceiver {
-    public static final String ACTION_RESTART_SERVICE = "com.ludostar.app.RESTART_NOTIF_SERVICE";
+    public static final String ACTION_RESTART_SERVICE = "com.ludostar2.app.RESTART_NOTIF_SERVICE";
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -971,7 +1042,7 @@ fs.writeFileSync(path.join(javaPkgDir, 'BootReceiver.java'), bootReceiverSource,
 
 // 6. Configure MainActivity.java for WebView camera/audio, loopback HTTP Range streaming, ExoPlayer, and LudoNative Bridge
 const mainActivityPath = path.join(javaPkgDir, 'MainActivity.java');
-const mainActivitySource = `package com.ludostar.app;
+const mainActivitySource = `package com.ludostar2.app;
 
 import android.Manifest;
 import android.app.Dialog;
@@ -1016,6 +1087,8 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
@@ -1024,6 +1097,7 @@ import androidx.media3.ui.PlayerView;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -1045,6 +1119,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -1058,6 +1133,16 @@ public class MainActivity extends BridgeActivity {
     private static final long MAX_MEDIA_CACHE_BYTES = 80L * 1024L * 1024L;
     private static final int MAX_MEDIA_CACHE_FILES = 20;
 
+    private static final class NativeMediaWriteSession {
+        final File file;
+        final OutputStream os;
+
+        NativeMediaWriteSession(File file, OutputStream os) {
+            this.file = file;
+            this.os = os;
+        }
+    }
+
     private PermissionRequest pendingWebPermissionRequest;
     private boolean startupPromptTriggered = false;
     private volatile boolean pendingOpenChat = false;
@@ -1068,6 +1153,7 @@ public class MainActivity extends BridgeActivity {
     private ServerSocket mediaServerSocket;
     private Thread mediaServerThread;
     private final ExecutorService mediaServerExecutor = Executors.newCachedThreadPool();
+    private final ConcurrentHashMap<String, NativeMediaWriteSession> activeMediaWrites = new ConcurrentHashMap<>();
 
     private Dialog activeVideoDialog;
     private ExoPlayer activeExoPlayer;
@@ -2029,6 +2115,7 @@ public class MainActivity extends BridgeActivity {
         PlayerView playerView = new PlayerView(this);
         playerView.setBackgroundColor(Color.BLACK);
         playerView.setUseController(true);
+        playerView.setControllerAutoShow(true);
         playerView.setKeepScreenOn(true);
         root.addView(playerView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2187,6 +2274,13 @@ public class MainActivity extends BridgeActivity {
         dialog.setContentView(root);
 
         final ExoPlayer player = new ExoPlayer.Builder(this).build();
+        player.setAudioAttributes(
+                new AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build(),
+                true
+        );
         playerView.setPlayer(player);
         player.addListener(new Player.Listener() {
             @Override
@@ -2440,7 +2534,7 @@ public class MainActivity extends BridgeActivity {
             LudoStarNotificationService.postHeadsUpNotification(
                     MainActivity.this,
                     9001,
-                    (title == null || title.isEmpty()) ? "Ludo Star" : title,
+                    (title == null || title.isEmpty()) ? "Ludo Star 2" : title,
                     (body == null || body.isEmpty()) ? "Chat notifications active 24/7" : body,
                     vibrate
             );
@@ -2496,6 +2590,82 @@ public class MainActivity extends BridgeActivity {
                 }
             } catch (Throwable ignored) {
                 return null;
+            }
+        }
+
+        @JavascriptInterface
+        public String beginNativeMediaWrite(String fileName, String mimeType) {
+            try {
+                File cacheDir = getMediaCacheDir();
+                String safeName = sanitizeVideoFilename(fileName, mimeType);
+                File outFile = new File(cacheDir, safeName);
+                OutputStream os = new BufferedOutputStream(new FileOutputStream(outFile), 65536);
+                String sessionId = UUID.randomUUID().toString();
+                activeMediaWrites.put(sessionId, new NativeMediaWriteSession(outFile, os));
+                return sessionId;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean appendNativeMediaChunk(String sessionId, String base64Chunk) {
+            if (sessionId == null || base64Chunk == null) return false;
+            NativeMediaWriteSession session = activeMediaWrites.get(sessionId);
+            if (session == null) return false;
+            try {
+                byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                if (bytes != null && bytes.length > 0) {
+                    session.os.write(bytes);
+                }
+                return true;
+            } catch (Throwable ignored) {
+                activeMediaWrites.remove(sessionId);
+                try {
+                    session.os.close();
+                } catch (Throwable ignored2) {
+                }
+                session.file.delete();
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String finishNativeMediaWrite(String sessionId) {
+            if (sessionId == null) return null;
+            NativeMediaWriteSession session = activeMediaWrites.remove(sessionId);
+            if (session == null) return null;
+            try {
+                session.os.flush();
+                session.os.close();
+                if (!session.file.exists() || session.file.length() <= 0L) {
+                    session.file.delete();
+                    return null;
+                }
+                pruneMediaCache(session.file);
+                try {
+                    String baseUrl = ensureMediaServerRunning();
+                    return baseUrl + "/media/" + URLEncoder.encode(session.file.getName(), "UTF-8")
+                            + "?token=" + mediaServerToken;
+                } catch (Throwable ignored) {
+                    return "/_capacitor_file_" + session.file.getAbsolutePath();
+                }
+            } catch (Throwable ignored) {
+                session.file.delete();
+                return null;
+            }
+        }
+
+        @JavascriptInterface
+        public void cancelNativeMediaWrite(String sessionId) {
+            if (sessionId == null) return;
+            NativeMediaWriteSession session = activeMediaWrites.remove(sessionId);
+            if (session != null) {
+                try {
+                    session.os.close();
+                } catch (Throwable ignored) {
+                }
+                session.file.delete();
             }
         }
 
@@ -2635,6 +2805,14 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         isAppInForeground = false;
         isChatScreenVisible = false;
+        for (NativeMediaWriteSession session : activeMediaWrites.values()) {
+            try {
+                session.os.close();
+            } catch (Throwable ignored) {
+            }
+            session.file.delete();
+        }
+        activeMediaWrites.clear();
         dismissActiveVideoPlayer();
         stopMediaServer();
         mediaServerExecutor.shutdownNow();

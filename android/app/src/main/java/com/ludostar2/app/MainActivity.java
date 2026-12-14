@@ -1,4 +1,4 @@
-package com.ludostar.app;
+package com.ludostar2.app;
 
 import android.Manifest;
 import android.app.Dialog;
@@ -43,6 +43,8 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
@@ -51,6 +53,7 @@ import androidx.media3.ui.PlayerView;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -72,6 +75,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -85,6 +89,16 @@ public class MainActivity extends BridgeActivity {
     private static final long MAX_MEDIA_CACHE_BYTES = 80L * 1024L * 1024L;
     private static final int MAX_MEDIA_CACHE_FILES = 20;
 
+    private static final class NativeMediaWriteSession {
+        final File file;
+        final OutputStream os;
+
+        NativeMediaWriteSession(File file, OutputStream os) {
+            this.file = file;
+            this.os = os;
+        }
+    }
+
     private PermissionRequest pendingWebPermissionRequest;
     private boolean startupPromptTriggered = false;
     private volatile boolean pendingOpenChat = false;
@@ -95,6 +109,7 @@ public class MainActivity extends BridgeActivity {
     private ServerSocket mediaServerSocket;
     private Thread mediaServerThread;
     private final ExecutorService mediaServerExecutor = Executors.newCachedThreadPool();
+    private final ConcurrentHashMap<String, NativeMediaWriteSession> activeMediaWrites = new ConcurrentHashMap<>();
 
     private Dialog activeVideoDialog;
     private ExoPlayer activeExoPlayer;
@@ -1056,6 +1071,7 @@ public class MainActivity extends BridgeActivity {
         PlayerView playerView = new PlayerView(this);
         playerView.setBackgroundColor(Color.BLACK);
         playerView.setUseController(true);
+        playerView.setControllerAutoShow(true);
         playerView.setKeepScreenOn(true);
         root.addView(playerView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1214,6 +1230,13 @@ public class MainActivity extends BridgeActivity {
         dialog.setContentView(root);
 
         final ExoPlayer player = new ExoPlayer.Builder(this).build();
+        player.setAudioAttributes(
+                new AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build(),
+                true
+        );
         playerView.setPlayer(player);
         player.addListener(new Player.Listener() {
             @Override
@@ -1467,7 +1490,7 @@ public class MainActivity extends BridgeActivity {
             LudoStarNotificationService.postHeadsUpNotification(
                     MainActivity.this,
                     9001,
-                    (title == null || title.isEmpty()) ? "Ludo Star" : title,
+                    (title == null || title.isEmpty()) ? "Ludo Star 2" : title,
                     (body == null || body.isEmpty()) ? "Chat notifications active 24/7" : body,
                     vibrate
             );
@@ -1523,6 +1546,82 @@ public class MainActivity extends BridgeActivity {
                 }
             } catch (Throwable ignored) {
                 return null;
+            }
+        }
+
+        @JavascriptInterface
+        public String beginNativeMediaWrite(String fileName, String mimeType) {
+            try {
+                File cacheDir = getMediaCacheDir();
+                String safeName = sanitizeVideoFilename(fileName, mimeType);
+                File outFile = new File(cacheDir, safeName);
+                OutputStream os = new BufferedOutputStream(new FileOutputStream(outFile), 65536);
+                String sessionId = UUID.randomUUID().toString();
+                activeMediaWrites.put(sessionId, new NativeMediaWriteSession(outFile, os));
+                return sessionId;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean appendNativeMediaChunk(String sessionId, String base64Chunk) {
+            if (sessionId == null || base64Chunk == null) return false;
+            NativeMediaWriteSession session = activeMediaWrites.get(sessionId);
+            if (session == null) return false;
+            try {
+                byte[] bytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                if (bytes != null && bytes.length > 0) {
+                    session.os.write(bytes);
+                }
+                return true;
+            } catch (Throwable ignored) {
+                activeMediaWrites.remove(sessionId);
+                try {
+                    session.os.close();
+                } catch (Throwable ignored2) {
+                }
+                session.file.delete();
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String finishNativeMediaWrite(String sessionId) {
+            if (sessionId == null) return null;
+            NativeMediaWriteSession session = activeMediaWrites.remove(sessionId);
+            if (session == null) return null;
+            try {
+                session.os.flush();
+                session.os.close();
+                if (!session.file.exists() || session.file.length() <= 0L) {
+                    session.file.delete();
+                    return null;
+                }
+                pruneMediaCache(session.file);
+                try {
+                    String baseUrl = ensureMediaServerRunning();
+                    return baseUrl + "/media/" + URLEncoder.encode(session.file.getName(), "UTF-8")
+                            + "?token=" + mediaServerToken;
+                } catch (Throwable ignored) {
+                    return "/_capacitor_file_" + session.file.getAbsolutePath();
+                }
+            } catch (Throwable ignored) {
+                session.file.delete();
+                return null;
+            }
+        }
+
+        @JavascriptInterface
+        public void cancelNativeMediaWrite(String sessionId) {
+            if (sessionId == null) return;
+            NativeMediaWriteSession session = activeMediaWrites.remove(sessionId);
+            if (session != null) {
+                try {
+                    session.os.close();
+                } catch (Throwable ignored) {
+                }
+                session.file.delete();
             }
         }
 
@@ -1662,6 +1761,14 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         isAppInForeground = false;
         isChatScreenVisible = false;
+        for (NativeMediaWriteSession session : activeMediaWrites.values()) {
+            try {
+                session.os.close();
+            } catch (Throwable ignored) {
+            }
+            session.file.delete();
+        }
+        activeMediaWrites.clear();
         dismissActiveVideoPlayer();
         stopMediaServer();
         mediaServerExecutor.shutdownNow();

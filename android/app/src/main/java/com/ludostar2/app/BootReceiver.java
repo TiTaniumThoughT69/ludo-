@@ -1,4 +1,4 @@
-package com.ludostar.app;
+package com.ludostar2.app;
 
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -7,7 +7,7 @@ import androidx.core.content.ContextCompat;
 import org.json.JSONObject;
 
 public class BootReceiver extends BroadcastReceiver {
-    public static final String ACTION_RESTART_SERVICE = "com.ludostar.app.RESTART_NOTIF_SERVICE";
+    public static final String ACTION_RESTART_SERVICE = "com.ludostar2.app.RESTART_NOTIF_SERVICE";
 
     @Override
     public void onReceive(Context context, Intent intent) {

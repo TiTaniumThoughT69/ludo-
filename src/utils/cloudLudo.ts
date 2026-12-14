@@ -1,6 +1,5 @@
 import {
   doc,
-  getDoc,
   onSnapshot,
   runTransaction,
   serverTimestamp,
@@ -284,9 +283,6 @@ export async function syncCloudLudoSnapshot(
   const path = `ludoRooms/${code}`;
   try {
     const ref = doc(db, 'ludoRooms', code);
-    const existsSnap = await getDoc(ref);
-    if (!existsSnap.exists()) return;
-
     await updateDoc(ref, {
       tokens: sanitizeTokens(snapshot.tokens),
       turnIndex: Math.max(0, Math.min(10, Math.floor(snapshot.turnIndex))),

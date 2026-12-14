@@ -8,10 +8,12 @@ import { PrivateChatRoom } from './components/PrivateChatRoom';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { InAppAlertBanner, InAppAlertPayload } from './components/InAppAlertBanner';
 import {
+  isFirestoreQuotaCooldownActive,
   normalizeChannelCode,
   sanitizeDeviceGuestId,
   subscribeToChannelRealtime,
 } from './utils/cloudChat';
+import { isFirestoreQuotaError } from './firebase';
 import {
   consumeNativePendingOpenChat,
   isNativeAndroid,
@@ -165,7 +167,12 @@ export default function App() {
   // Global In-App Pop-up Alerts (typing, online, new message) even while on Ludo screens
   useEffect(() => {
     const roomCode = normalizeChannelCode(notifCfg.roomCode || '');
-    if (screen === 'private_chat' || !notifCfg.notifEnabled || roomCode.length < 2) {
+    if (
+      screen === 'private_chat' ||
+      !notifCfg.notifEnabled ||
+      roomCode.length < 2 ||
+      isFirestoreQuotaCooldownActive()
+    ) {
       return;
     }
 
@@ -177,82 +184,115 @@ export default function App() {
 
     let initialMembersDone = false;
     let initialMsgsDone = false;
+    let selfConfirmedInRoom = false;
     const prevOnline = new Map<string, boolean>();
     const prevTyping = new Map<string, boolean>();
     const knownMsgs = new Set<string>();
 
-    const unsub = subscribeToChannelRealtime(roomCode, {
-      onChannelConfig: () => {},
-      onMembers: (list) => {
-        const now = Date.now();
-        if (initialMembersDone) {
-          for (const m of list) {
-            if (m.guestId === selfId) continue;
-            const wasOnline = prevOnline.get(m.guestId) ?? false;
-            const wasTyping = prevTyping.get(m.guestId) ?? false;
-            const isTypingNow = Boolean(m.typingUntilMs && m.typingUntilMs > now);
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    unsub = subscribeToChannelRealtime(
+      roomCode,
+      {
+        onChannelConfig: (cfg) => {
+          if (cfg.memberIds.includes(selfId)) {
+            selfConfirmedInRoom = true;
+            return;
+          }
+          if (selfConfirmedInRoom) {
+            try {
+              const raw = JSON.parse(
+                localStorage.getItem('ludostar_secret_guest_v1') || '{}'
+              ) as Record<string, unknown>;
+              raw.roomCode = '';
+              localStorage.setItem('ludostar_secret_guest_v1', JSON.stringify(raw));
+            } catch {
+              // ignore
+            }
+            syncNativeNotificationConfig({ roomCode: '' });
+            window.dispatchEvent(new Event('ludostar:prefs-updated'));
+          }
+        },
+        onMembers: (list) => {
+          const now = Date.now();
+          if (initialMembersDone) {
+            for (const m of list) {
+              if (m.guestId === selfId) continue;
+              const wasOnline = prevOnline.get(m.guestId) ?? false;
+              const wasTyping = prevTyping.get(m.guestId) ?? false;
+              const isTypingNow = Boolean(m.typingUntilMs && m.typingUntilMs > now);
 
-            if (!wasOnline && m.online && notifyOnline) {
-              showFloatingAlert({
-                id: `online-${m.guestId}-${now}`,
-                kind: 'online',
-                title: discreet ? 'Ludo Star' : m.guestName,
-                body: discreet ? 'Friend joined match table!' : 'Came online now',
-              });
-            } else if (!wasTyping && isTypingNow) {
-              showFloatingAlert({
-                id: `typing-${m.guestId}-${now}`,
-                kind: 'typing',
-                title: discreet ? 'Ludo Star' : m.guestName,
-                body: discreet ? 'Table update...' : 'Is typing...',
-              });
+              if (!wasOnline && m.online && notifyOnline) {
+                showFloatingAlert({
+                  id: `online-${m.guestId}-${now}`,
+                  kind: 'online',
+                  title: discreet ? 'Ludo Star' : m.guestName,
+                  body: discreet ? 'Friend joined match table!' : 'Came online now',
+                });
+              } else if (!wasTyping && isTypingNow) {
+                showFloatingAlert({
+                  id: `typing-${m.guestId}-${now}`,
+                  kind: 'typing',
+                  title: discreet ? 'Ludo Star' : m.guestName,
+                  body: discreet ? 'Table update...' : 'Is typing...',
+                });
+              }
             }
           }
-        }
-        prevOnline.clear();
-        prevTyping.clear();
-        for (const m of list) {
-          prevOnline.set(m.guestId, m.online);
-          prevTyping.set(m.guestId, Boolean(m.typingUntilMs && m.typingUntilMs > now));
-        }
-        initialMembersDone = true;
-      },
-      onMessages: (list) => {
-        if (!initialMsgsDone) {
-          for (const m of list) knownMsgs.add(m.id);
-          initialMsgsDone = true;
-          return;
-        }
-        for (const msg of list) {
-          if (knownMsgs.has(msg.id)) continue;
-          knownMsgs.add(msg.id);
-          if (msg.senderId === selfId) continue;
-
-          soundFX.playMessageChime();
-          if (vibrate && typeof navigator !== 'undefined' && navigator.vibrate) {
-            navigator.vibrate([120, 60, 120]);
+          prevOnline.clear();
+          prevTyping.clear();
+          for (const m of list) {
+            prevOnline.set(m.guestId, m.online);
+            prevTyping.set(m.guestId, Boolean(m.typingUntilMs && m.typingUntilMs > now));
           }
-          showFloatingAlert({
-            id: `msg-${msg.id}`,
-            kind: 'message',
-            title: discreet ? 'Ludo Star' : msg.senderName,
-            body: discreet
-              ? 'Your bonus turn is ready!'
-              : !preview
-              ? 'Sent a new message'
-              : msg.type === 'text'
-              ? msg.text || 'New message'
-              : msg.type === 'voice'
-              ? 'Sent a voice message'
-              : `Sent a ${msg.type} snap`,
-          });
-        }
+          initialMembersDone = true;
+        },
+        onMessages: (list) => {
+          if (!initialMsgsDone) {
+            for (const m of list) knownMsgs.add(m.id);
+            initialMsgsDone = true;
+            return;
+          }
+          for (const msg of list) {
+            if (knownMsgs.has(msg.id)) continue;
+            knownMsgs.add(msg.id);
+            if (msg.senderId === selfId) continue;
+
+            soundFX.playMessageChime();
+            if (vibrate && typeof navigator !== 'undefined' && navigator.vibrate) {
+              navigator.vibrate([120, 60, 120]);
+            }
+            showFloatingAlert({
+              id: `msg-${msg.id}`,
+              kind: 'message',
+              title: discreet ? 'Ludo Star' : msg.senderName,
+              body: discreet
+                ? 'Your bonus turn is ready!'
+                : !preview
+                ? 'Sent a new message'
+                : msg.type === 'text'
+                ? msg.text || 'New message'
+                : msg.type === 'voice'
+                ? 'Sent a voice message'
+                : `Sent a ${msg.type} snap`,
+            });
+          }
+        },
+        onError: (err) => {
+          if (isFirestoreQuotaError(err) && !disposed) {
+            disposed = true;
+            unsub?.();
+            unsub = null;
+          }
+        },
       },
-      onError: () => {},
-    });
+      { messageLimit: 5 }
+    );
 
     return () => {
-      unsub();
+      disposed = true;
+      unsub?.();
+      unsub = null;
     };
   }, [
     screen,

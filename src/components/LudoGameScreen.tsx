@@ -21,6 +21,7 @@ import {
   SAFE_GLOBAL_INDICES,
 } from '../utils/ludoEngine';
 import { soundFX } from '../utils/sound';
+import { getFriendlyFirestoreErrorMessage } from '../firebase';
 import {
   CloudLudoSnapshot,
   joinCloudLudoRoom,
@@ -259,9 +260,9 @@ export const LudoGameScreen: React.FC<LudoGameScreenProps> = ({
           }
         );
       })
-      .catch(() => {
+      .catch((err) => {
         if (active) {
-          setStatusBanner('Could not connect to online table.');
+          setStatusBanner(getFriendlyFirestoreErrorMessage(err, 'Could not connect to online table.'));
         }
       });
 

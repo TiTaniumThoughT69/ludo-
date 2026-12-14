@@ -1,5 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Delete, Lock, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import { isNativeAndroid } from '../utils/notifications';
+import ludoHomeBg from '../assets/images/ludo_home_bg_1797020725870.jpg';
 
 export const PIN_HASH_KEY = 'ludostar_vault_pin_hash_v1';
 export const PIN_ENABLED_KEY = 'ludostar_vault_pin_enabled_v1';
@@ -106,6 +108,8 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
   onSuccess,
   onCancel,
 }) => {
+  const useWebControllerTheme = !isNativeAndroid();
+
   const [savedHash, setSavedHash] = useState<string | null>(() =>
     localStorage.getItem(PIN_HASH_KEY)
   );
@@ -131,7 +135,7 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
     };
   }, []);
 
-  const triggerError = (msg: string) => {
+  const triggerError = useCallback((msg: string) => {
     setErrorMsg(msg);
     setShake(true);
     setPin('');
@@ -142,14 +146,17 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
       setShake(false);
       shakeTimerRef.current = null;
     }, 400);
-  };
+  }, []);
 
-  useEffect(() => {
-    if (pin.length !== 4) return;
+  const submitCurrentPin = useCallback(
+    async (value: string) => {
+      if (value.length !== 4) {
+        triggerError('Enter all 4 digits');
+        return;
+      }
 
-    const processPin = async () => {
       if (step === 'verify_old' && savedHash) {
-        const hashed = await hashPin(pin);
+        const hashed = await hashPin(value);
         if (hashed === savedHash) {
           setPin('');
           setErrorMsg(null);
@@ -161,7 +168,7 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
       }
 
       if (step === 'create') {
-        setFirstPin(pin);
+        setFirstPin(value);
         setPin('');
         setErrorMsg(null);
         setStep('confirm');
@@ -169,13 +176,13 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
       }
 
       if (step === 'confirm') {
-        if (pin !== firstPin) {
+        if (value !== firstPin) {
           triggerError('PINs did not match. Try again.');
           setFirstPin('');
           setStep('create');
           return;
         }
-        const hashed = await hashPin(pin);
+        const hashed = await hashPin(value);
         localStorage.setItem(PIN_HASH_KEY, hashed);
         setChatPinRequired(true);
         setSavedHash(hashed);
@@ -184,27 +191,50 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
       }
 
       if (step === 'enter' && savedHash) {
-        const hashed = await hashPin(pin);
+        const hashed = await hashPin(value);
         if (hashed === savedHash) {
           onSuccess();
         } else {
           triggerError('Incorrect 4-digit PIN');
         }
       }
-    };
+    },
+    [step, savedHash, firstPin, onSuccess, triggerError]
+  );
 
-    void processPin();
-  }, [pin, step, firstPin, savedHash, onSuccess]);
+  useEffect(() => {
+    if (pin.length !== 4) return;
+    void submitCurrentPin(pin);
+  }, [pin, submitCurrentPin]);
 
-  const handleDigit = (d: string) => {
-    if (pin.length >= 4) return;
+  const handleDigit = useCallback((d: string) => {
     setErrorMsg(null);
-    setPin((prev) => prev + d);
-  };
+    setPin((prev) => (prev.length >= 4 ? prev : prev + d));
+  }, []);
 
-  const handleBackspace = () => {
+  const handleBackspace = useCallback(() => {
+    setErrorMsg(null);
     setPin((prev) => prev.slice(0, -1));
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!useWebControllerTheme) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (confirmReset) return;
+      if (e.key >= '0' && e.key <= '9') {
+        e.preventDefault();
+        handleDigit(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        handleBackspace();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onCancel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [useWebControllerTheme, confirmReset, handleDigit, handleBackspace, onCancel]);
 
   const executeResetPin = (clearLocalShortcuts: boolean) => {
     localStorage.removeItem(PIN_HASH_KEY);
@@ -258,6 +288,201 @@ export const PinLockModal: React.FC<PinLockModalProps> = ({
       : step === 'confirm'
       ? 'Re-enter your 4-digit PIN to save'
       : 'Unlock private guest chat';
+
+  // Web-only Controller Mode theme styled to match Ludo Star's royal plum, gold & emerald palette
+  if (useWebControllerTheme) {
+    const webHeading =
+      step === 'enter'
+        ? 'Join a game'
+        : step === 'verify_old'
+        ? 'Verify pairing code'
+        : step === 'confirm'
+        ? 'Confirm pairing code'
+        : 'Set pairing code';
+
+    const webSubtitle =
+      step === 'enter'
+        ? "Scan the game's QR code or enter its pairing code."
+        : step === 'verify_old'
+        ? 'Enter your current 4-digit pairing code to change it.'
+        : step === 'confirm'
+        ? 'Re-enter your 4-digit pairing code to save.'
+        : 'Create a 4-digit pairing code to lock access on this browser.';
+
+    const webPrimaryLabel =
+      step === 'enter'
+        ? 'Pair with Game'
+        : step === 'verify_old'
+        ? 'Verify Code'
+        : step === 'confirm'
+        ? 'Save Pairing Code'
+        : 'Continue';
+
+    return (
+      <div className="fixed inset-0 z-50 bg-[#1a020e] flex flex-col justify-between text-white select-none overflow-hidden">
+        {/* Subtle Ludo game atmosphere backdrop */}
+        <div className="absolute inset-0 pointer-events-none overflow-hidden">
+          <img
+            src={ludoHomeBg}
+            alt=""
+            aria-hidden="true"
+            className="w-full h-full object-cover object-[50%_38%] opacity-25 blur-xl scale-110 select-none"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#4e0d2e]/85 via-[#2b0618]/92 to-[#14010a]/98" />
+        </div>
+
+        {/* Top Bar */}
+        <div className="relative z-10 flex items-center justify-center px-5 pt-[max(1.1rem,env(safe-area-inset-top))] pb-3 bg-[#390820]/80 backdrop-blur-md border-b border-amber-300/15 shrink-0">
+          <h1
+            className="font-display font-extrabold text-[15px] tracking-wide text-amber-100"
+            style={{ textShadow: '0 1px 2px rgba(0,0,0,0.45)' }}
+          >
+            Controller Mode
+          </h1>
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Close"
+            className="absolute right-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-[#240414]/90 hover:bg-[#5e1237] border border-amber-300/25 active:scale-95 flex items-center justify-center text-amber-100 transition cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Center Card */}
+        <div className="relative z-10 flex-1 flex flex-col items-center justify-center px-5 py-4 overflow-y-auto no-scrollbar">
+          <div className="w-full max-w-[400px] rounded-[24px] bg-[#360920]/90 backdrop-blur-md border border-amber-400/25 border-t-amber-200/30 px-5 pt-5 pb-4 shadow-[0_20px_50px_rgba(0,0,0,0.65)]">
+            <h2
+              className="font-display font-extrabold text-[22px] tracking-tight text-white"
+              style={{ textShadow: '0 2px 4px rgba(0,0,0,0.4)' }}
+            >
+              {webHeading}
+            </h2>
+            <p className="text-[13px] leading-snug text-rose-100/75 mt-1">
+              {webSubtitle}
+            </p>
+
+            {confirmReset ? (
+              <div className="mt-5 space-y-3 rounded-2xl bg-[#240515] border border-rose-400/35 p-4">
+                <p className="text-xs text-rose-100/85 leading-relaxed">
+                  Forgot your pairing code? Resetting clears saved room shortcuts from this browser before setting a new 4-digit code.
+                </p>
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(false)}
+                    className="flex-1 h-11 rounded-xl bg-[#4c1230] hover:bg-[#5d183b] border border-white/10 text-xs font-display font-bold text-white transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeResetPin(true)}
+                    className="flex-1 h-11 rounded-xl bg-gradient-to-b from-rose-500 to-rose-700 hover:from-rose-400 hover:to-rose-600 text-xs font-display font-bold text-white shadow-md transition cursor-pointer"
+                  >
+                    Reset Code
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Four-digit pairing code box */}
+                <div
+                  className={`mt-4 h-12 w-full rounded-xl bg-[#220413] border ${
+                    errorMsg ? 'border-rose-400/80' : 'border-amber-400/30'
+                  } px-4 flex items-center justify-center shadow-inner ${shake ? 'animate-shake' : ''}`}
+                >
+                  {pin.length === 0 ? (
+                    <span className="text-[14px] text-rose-100/45 font-medium tracking-wide">
+                      Four-digit pairing code
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-4">
+                      {[0, 1, 2, 3].map((idx) => {
+                        const filled = idx < pin.length;
+                        return (
+                          <span
+                            key={idx}
+                            className={`w-3.5 h-3.5 rounded-full transition-all duration-150 ${
+                              filled
+                                ? 'bg-gradient-to-b from-[#fde047] to-[#f59e0b] scale-110 shadow-[0_0_10px_rgba(251,191,36,0.75)]'
+                                : 'bg-[#4f1634] border border-white/10'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Primary Ludo Green 3D CTA */}
+                <button
+                  type="button"
+                  onClick={() => void submitCurrentPin(pin)}
+                  className="mt-3.5 w-full h-12 rounded-xl bg-gradient-to-b from-[#9be227] via-[#78c61c] to-[#52a611] border-t border-[#d7ff82] shadow-[0_4px_0_#1f6801,0_8px_16px_rgba(0,0,0,0.4)] active:translate-y-0.5 active:shadow-[0_2px_0_#1f6801] transition-all font-display font-extrabold text-[15px] tracking-wide text-white cursor-pointer"
+                  style={{ textShadow: '0 1px 2px rgba(0,0,0,0.38)' }}
+                >
+                  {webPrimaryLabel}
+                </button>
+
+                {/* Secondary Gold-Trimmed Plum Button */}
+                <button
+                  type="button"
+                  onClick={handleResetPin}
+                  className="mt-3 w-full h-11 rounded-xl bg-[#290618] hover:bg-[#33081f] border border-amber-400/25 active:scale-[0.985] transition font-display font-bold text-[13px] text-amber-300 cursor-pointer"
+                >
+                  Reset Pairing Code
+                </button>
+
+                <div className="mt-3.5 min-h-[18px] text-[12px]">
+                  {errorMsg ? (
+                    <span className="text-rose-300 font-semibold">{errorMsg}</span>
+                  ) : (
+                    <span className="text-rose-100/55">Nearby games appear below.</span>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Bottom Numeric Keypad Dock */}
+        <div className="relative z-10 bg-[#1e0310]/95 backdrop-blur-md border-t border-amber-400/15 px-4 pt-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] shrink-0 shadow-[0_-10px_30px_rgba(0,0,0,0.4)]">
+          <div className="grid grid-cols-3 gap-2.5 max-w-[380px] mx-auto">
+            {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((d) => (
+              <button
+                key={d}
+                type="button"
+                disabled={confirmReset}
+                onClick={() => handleDigit(d)}
+                className="h-12 rounded-full bg-gradient-to-b from-[#5d173c] to-[#420d28] hover:from-[#6f1c48] hover:to-[#4f1031] border-t border-white/15 shadow-[0_3px_0_#18020d] active:translate-y-0.5 active:shadow-[0_1px_0_#18020d] active:from-amber-500/40 active:to-amber-600/40 disabled:opacity-45 transition-all font-mono-num text-[22px] font-bold tabular-nums text-white flex items-center justify-center cursor-pointer"
+              >
+                {d}
+              </button>
+            ))}
+            <div aria-hidden="true" className="h-12" />
+            <button
+              type="button"
+              disabled={confirmReset}
+              onClick={() => handleDigit('0')}
+              className="h-12 rounded-full bg-gradient-to-b from-[#5d173c] to-[#420d28] hover:from-[#6f1c48] hover:to-[#4f1031] border-t border-white/15 shadow-[0_3px_0_#18020d] active:translate-y-0.5 active:shadow-[0_1px_0_#18020d] active:from-amber-500/40 active:to-amber-600/40 disabled:opacity-45 transition-all font-mono-num text-[22px] font-bold tabular-nums text-white flex items-center justify-center cursor-pointer"
+            >
+              0
+            </button>
+            <button
+              type="button"
+              disabled={confirmReset}
+              onClick={handleBackspace}
+              aria-label="Backspace"
+              className="h-12 rounded-full hover:bg-white/10 active:scale-90 disabled:opacity-45 transition text-amber-200 hover:text-white flex items-center justify-center cursor-pointer"
+            >
+              <Delete className="w-6 h-6" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-50 bg-[#0d0a18]/95 backdrop-blur-md flex flex-col items-center justify-center p-5 text-white select-none">

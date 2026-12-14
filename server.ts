@@ -388,6 +388,14 @@ interface PresenceEvent {
   timestamp: number;
 }
 
+interface ServerChatReplyTarget {
+  id: string;
+  senderId: string;
+  senderName: string;
+  type: 'text' | 'photo' | 'video' | 'voice';
+  preview: string;
+}
+
 interface ServerChatMessage {
   id: string;
   roomCode: string;
@@ -400,6 +408,7 @@ interface ServerChatMessage {
   mimeType?: string;
   caption?: string;
   durationSec?: number;
+  replyTo?: ServerChatReplyTarget;
   vanish: boolean;
   createdAt: number;
   seenBy: string[];
@@ -779,7 +788,11 @@ async function startServer() {
   app.post('/api/chat/channel/join', (req, res) => {
     const account = findAccountByToken(req);
     const body = req.body || {};
-    const handle = account?.guestHandle || normalizeHandle(body.guestId);
+    const rawGuest = String(body.guestId || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    const handle = account?.guestHandle || rawGuest;
     const displayName =
       String(body.displayName || account?.displayName || handle || 'Guest').trim().slice(0, 30) || 'Guest';
     const code = normalizeChannel(body.roomCode);
@@ -914,6 +927,53 @@ async function startServer() {
     const prevLen = pushStore.subscriptions.length;
     pushStore.subscriptions = pushStore.subscriptions.filter(
       (s) => !(s.guestId === cleanGuestId && s.roomCode === normalized)
+    );
+    if (pushStore.subscriptions.length !== prevLen) {
+      savePushStore();
+    }
+
+    res.json({ ok: true });
+  });
+
+  app.post('/api/chat/kick', (req, res) => {
+    const { roomCode, targetGuestId } = req.body || {};
+    if (typeof roomCode !== 'string' || typeof targetGuestId !== 'string') {
+      res.status(400).json({ error: 'Missing roomCode or targetGuestId' });
+      return;
+    }
+    const normalized = normalizeChannel(roomCode);
+    const cleanTargetId = targetGuestId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!normalized || !cleanTargetId) {
+      res.status(400).json({ error: 'Invalid roomCode or targetGuestId' });
+      return;
+    }
+
+    const room = chatRooms.get(normalized);
+    if (room) {
+      broadcastToRoom(room, {
+        type: 'chat:kicked',
+        roomCode: normalized,
+        targetGuestId: cleanTargetId,
+      });
+      room.members.delete(cleanTargetId);
+      broadcastToRoom(room, {
+        type: 'chat:presence',
+        members: serializeMembers(room),
+        presenceLog: room.presenceLog.slice(-40),
+      });
+    }
+
+    const cloudCh = cloudStore.channels[normalized];
+    if (cloudCh) {
+      cloudCh.memberHandles = cloudCh.memberHandles.filter((h) => h !== cleanTargetId);
+      delete cloudCh.memberNames[cleanTargetId];
+      cloudCh.updatedAt = Date.now();
+      saveCloudStore(true);
+    }
+
+    const prevLen = pushStore.subscriptions.length;
+    pushStore.subscriptions = pushStore.subscriptions.filter(
+      (s) => !(s.guestId === cleanTargetId && s.roomCode === normalized)
     );
     if (pushStore.subscriptions.length !== prevLen) {
       savePushStore();
@@ -1151,6 +1211,7 @@ async function startServer() {
       mimeType,
       caption,
       durationSec,
+      replyTo,
       vanish,
     } = req.body || {};
 
@@ -1176,6 +1237,19 @@ async function startServer() {
         typeof senderName === 'string' && senderName.trim()
           ? senderName.trim().slice(0, 40)
           : 'Guest';
+      let sanitizedReply: ServerChatReplyTarget | undefined;
+      if (replyTo && typeof replyTo === 'object' && typeof (replyTo as Record<string, unknown>).id === 'string') {
+        const rt = replyTo as Record<string, unknown>;
+        const rtType =
+          rt.type === 'photo' || rt.type === 'video' || rt.type === 'voice' ? rt.type : 'text';
+        sanitizedReply = {
+          id: String(rt.id).slice(0, 128),
+          senderId: String(rt.senderId || '').slice(0, 64),
+          senderName: String(rt.senderName || 'Guest').slice(0, 30),
+          type: rtType,
+          preview: String(rt.preview || 'Message').slice(0, 200),
+        };
+      }
       const chatMsg: ServerChatMessage = {
         id: msgId,
         roomCode: room.roomCode,
@@ -1188,6 +1262,7 @@ async function startServer() {
         mimeType: typeof mimeType === 'string' ? mimeType : undefined,
         caption: typeof caption === 'string' ? caption.slice(0, 300) : undefined,
         durationSec: typeof durationSec === 'number' ? durationSec : undefined,
+        ...(sanitizedReply ? { replyTo: sanitizedReply } : {}),
         vanish: Boolean(vanish ?? room.vanishMode),
         createdAt: Date.now(),
         seenBy: [cleanSenderId],
@@ -1559,6 +1634,24 @@ async function startServer() {
             ? msg.kind
             : 'text';
 
+        let sanitizedReply: ServerChatReplyTarget | undefined;
+        if (
+          msg.replyTo &&
+          typeof msg.replyTo === 'object' &&
+          typeof (msg.replyTo as Record<string, unknown>).id === 'string'
+        ) {
+          const rt = msg.replyTo as Record<string, unknown>;
+          const rtType =
+            rt.type === 'photo' || rt.type === 'video' || rt.type === 'voice' ? rt.type : 'text';
+          sanitizedReply = {
+            id: String(rt.id).slice(0, 128),
+            senderId: String(rt.senderId || '').slice(0, 64),
+            senderName: String(rt.senderName || 'Guest').slice(0, 30),
+            type: rtType,
+            preview: String(rt.preview || 'Message').slice(0, 200),
+          };
+        }
+
         const chatMsg: ServerChatMessage = {
           id,
           roomCode: activeChatRoom.roomCode,
@@ -1571,6 +1664,7 @@ async function startServer() {
           mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
           caption: typeof msg.caption === 'string' ? msg.caption.slice(0, 300) : undefined,
           durationSec: typeof msg.durationSec === 'number' ? msg.durationSec : undefined,
+          ...(sanitizedReply ? { replyTo: sanitizedReply } : {}),
           vanish: Boolean(msg.vanish ?? activeChatRoom.vanishMode),
           createdAt: Date.now(),
           seenBy: [activeGuestId],

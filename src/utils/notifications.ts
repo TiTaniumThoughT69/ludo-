@@ -15,6 +15,10 @@ export interface LudoNativeBridge {
   consumePendingOpenChat?: () => boolean;
   saveMediaToDownloads?: (dataUrl: string, fileName: string, mimeType: string) => boolean;
   cacheVideoFile?: (dataUrl: string, fileName: string) => string | null;
+  beginNativeMediaWrite?: (fileName: string, mimeType: string) => string | null;
+  appendNativeMediaChunk?: (sessionId: string, base64Chunk: string) => boolean;
+  finishNativeMediaWrite?: (sessionId: string) => string | null;
+  cancelNativeMediaWrite?: (sessionId: string) => void;
   getLocalMediaServerUrl?: () => string;
   getLocalMediaToken?: () => string;
   playNativeVideo?: (mediaIdOrUrl: string, title: string, mimeType: string) => void;
@@ -208,6 +212,52 @@ function readBlobAsDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+async function writeBlobViaChunkedBridge(
+  blob: Blob,
+  fileName: string,
+  mimeType: string
+): Promise<string | null> {
+  const bridge = window.LudoNative;
+  if (
+    !bridge?.beginNativeMediaWrite ||
+    !bridge?.appendNativeMediaChunk ||
+    !bridge?.finishNativeMediaWrite
+  ) {
+    return null;
+  }
+
+  const sessionId = bridge.beginNativeMediaWrite(fileName, mimeType);
+  if (!sessionId) return null;
+
+  try {
+    const CHUNK_BYTES = 192 * 1024;
+    for (let offset = 0; offset < blob.size; offset += CHUNK_BYTES) {
+      const slice = blob.slice(offset, Math.min(offset + CHUNK_BYTES, blob.size));
+      const buf = new Uint8Array(await slice.arrayBuffer());
+      const ok = bridge.appendNativeMediaChunk(sessionId, bytesToBase64(buf));
+      if (!ok) {
+        bridge.cancelNativeMediaWrite?.(sessionId);
+        return null;
+      }
+    }
+    const url = bridge.finishNativeMediaWrite(sessionId);
+    return url && url.length > 0 ? url : null;
+  } catch {
+    bridge.cancelNativeMediaWrite?.(sessionId);
+    return null;
+  }
+}
+
 export async function prepareNativeMediaPlayback(
   blob: Blob,
   fileName: string,
@@ -218,13 +268,23 @@ export async function prepareNativeMediaPlayback(
 
   if (cacheKey && nativeMediaUrlCache.has(cacheKey)) {
     const existing = nativeMediaUrlCache.get(cacheKey)!;
+    if (existing.startsWith('/_capacitor_file_')) {
+      return existing;
+    }
     try {
       const check = await fetch(existing, { method: 'HEAD' });
       if (check.ok) return existing;
     } catch {
-      // re-upload below if evicted/restarted
+      // Fall through if server restarted or check blocked
     }
     nativeMediaUrlCache.delete(cacheKey);
+  }
+
+  // Primary path: Chunked JNI stream directly into Android app cache (bypasses PNA/CORS and multi-MB JNI strings)
+  const chunkedUrl = await writeBlobViaChunkedBridge(blob, fileName, mimeType);
+  if (chunkedUrl) {
+    if (cacheKey) nativeMediaUrlCache.set(cacheKey, chunkedUrl);
+    return chunkedUrl;
   }
 
   try {
@@ -253,7 +313,7 @@ export async function prepareNativeMediaPlayback(
       }
     }
   } catch {
-    // Fall back to bridge write below
+    // Fall back to single-shot bridge write below
   }
 
   try {

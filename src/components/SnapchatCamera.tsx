@@ -900,13 +900,13 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
           'video/webm',
         ]
       : [
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs=h264,opus',
+          'video/webm',
           'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
           'video/mp4;codecs=avc1,mp4a.40.2',
           'video/mp4',
-          'video/webm;codecs=vp8,opus',
-          'video/webm;codecs=h264,opus',
-          'video/webm',
-          'video/webm;codecs=vp9,opus',
         ];
 
     const supportedMime =
@@ -1346,12 +1346,26 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
                 <p className="text-sm font-semibold">
                   Video ready ({captured.durationSec || 1}s · {(captured.blob.size / (1024 * 1024)).toFixed(1)} MB)
                 </p>
-                {isNativeAndroid() && nativePreviewUrl && (
+                {isNativeAndroid() && (
                   <button
                     type="button"
-                    onClick={() =>
-                      openNativeVideoPlayer(nativePreviewUrl, 'Camera Preview', captured.mimeType)
-                    }
+                    onClick={() => {
+                      void (async () => {
+                        const ext = captured.mimeType.includes('webm') ? 'webm' : 'mp4';
+                        const target =
+                          nativePreviewUrl ||
+                          (await prepareNativeMediaPlayback(
+                            captured.blob,
+                            `cam_preview_${Date.now()}.${ext}`,
+                            captured.mimeType,
+                            captured.previewUrl
+                          ));
+                        if (target) {
+                          setNativePreviewUrl(target);
+                          openNativeVideoPlayer(target, 'Camera Preview', captured.mimeType);
+                        }
+                      })();
+                    }}
                     className="mx-auto px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-1.5"
                   >
                     <Play className="w-3.5 h-3.5 fill-slate-950" />
@@ -1362,8 +1376,8 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
               </div>
             ) : (
               <video
-                key={nativePreviewUrl || captured.previewUrl}
-                src={nativePreviewUrl || captured.previewUrl}
+                key={captured.previewUrl}
+                src={captured.previewUrl}
                 autoPlay
                 loop
                 muted={previewMuted}
@@ -1390,12 +1404,26 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
             </button>
 
             <div className="absolute top-[max(0.85rem,env(safe-area-inset-top))] right-4 flex items-center gap-2 z-20">
-              {captured.kind === 'video' && isNativeAndroid() && nativePreviewUrl && (
+              {captured.kind === 'video' && isNativeAndroid() && (
                 <button
                   type="button"
-                  onClick={() =>
-                    openNativeVideoPlayer(nativePreviewUrl, 'Camera Preview', captured.mimeType)
-                  }
+                  onClick={() => {
+                    void (async () => {
+                      const ext = captured.mimeType.includes('webm') ? 'webm' : 'mp4';
+                      const target =
+                        nativePreviewUrl ||
+                        (await prepareNativeMediaPlayback(
+                          captured.blob,
+                          `cam_preview_${Date.now()}.${ext}`,
+                          captured.mimeType,
+                          captured.previewUrl
+                        ));
+                      if (target) {
+                        setNativePreviewUrl(target);
+                        openNativeVideoPlayer(target, 'Camera Preview', captured.mimeType);
+                      }
+                    })();
+                  }}
                   aria-label="Open preview in HD Player"
                   className="px-3 h-10 rounded-full bg-black/65 border border-white/20 text-white text-xs font-semibold flex items-center gap-1.5"
                 >

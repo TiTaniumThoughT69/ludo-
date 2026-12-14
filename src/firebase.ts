@@ -46,6 +46,11 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isFirestoreQuotaError(error)) {
+    const msg = getFriendlyFirestoreErrorMessage(error);
+    console.warn('Firestore Quota Reached:', operationType, path);
+    throw new Error(msg);
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -65,6 +70,43 @@ export function handleFirestoreError(
   };
   console.error('Firestore Error:', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  const combined = `${code} ${msg}`.toLowerCase();
+  return (
+    combined.includes('resource-exhausted') ||
+    combined.includes('resource_exhausted') ||
+    combined.includes('quota limit exceeded') ||
+    combined.includes('quota exceeded')
+  );
+}
+
+export function getFriendlyFirestoreErrorMessage(
+  error: unknown,
+  fallback = 'Could not reach cloud database right now.'
+): string {
+  if (isFirestoreQuotaError(error)) {
+    return 'Daily cloud database read limit reached. Free tier resets at midnight Pacific time.';
+  }
+  if (error instanceof Error) {
+    if (error.message.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(error.message) as { error?: string };
+        return parsed.error || fallback;
+      } catch {
+        return error.message || fallback;
+      }
+    }
+    return error.message || fallback;
+  }
+  return fallback;
 }
 
 async function testConnection() {

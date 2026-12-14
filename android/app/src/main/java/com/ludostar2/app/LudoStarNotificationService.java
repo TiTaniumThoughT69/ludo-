@@ -1,4 +1,4 @@
-package com.ludostar.app;
+package com.ludostar2.app;
 
 import android.app.AlarmManager;
 import android.app.Notification;
@@ -40,9 +40,13 @@ public class LudoStarNotificationService extends Service {
     public static final String CHANNEL_BG_SYNC = "ludo_bg_sync";
     public static final String CHANNEL_ALERTS = "ludo_chat_alerts";
     private static final int FG_NOTIFICATION_ID = 7001;
-    private static final long POLL_INTERVAL_MS = 4500L;
+    private static final long POLL_INTERVAL_MS = 25000L;
+    private static final String KEY_QUOTA_BACKOFF_UNTIL = "quota_backoff_until_ms";
+    private static final long QUOTA_BACKOFF_MS = 30L * 60L * 1000L;
 
     public static volatile boolean isRunning = false;
+
+    private static class QuotaExceededException extends Exception {}
 
     private final AtomicBoolean keepPolling = new AtomicBoolean(false);
     private Thread pollThread;
@@ -122,7 +126,7 @@ public class LudoStarNotificationService extends Service {
 
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_BG_SYNC)
                 .setSmallIcon(R.drawable.ic_stat_ludo)
-                .setContentTitle("Ludo Star")
+                .setContentTitle("Ludo Star 2")
                 .setContentText("Live alerts active")
                 .setOngoing(true)
                 .setSilent(true)
@@ -151,7 +155,7 @@ public class LudoStarNotificationService extends Service {
             int tick = 0;
             while (keepPolling.get()) {
                 try {
-                    boolean checkMembers = (tick % 2 == 0);
+                    boolean checkMembers = (tick % 4 == 0);
                     boolean shouldContinue = pollOnce(getApplicationContext(), checkMembers);
                     if (!shouldContinue) {
                         stopSelf();
@@ -311,65 +315,64 @@ public class LudoStarNotificationService extends Service {
         boolean vibration = cfg.optBoolean("vibration", true);
         boolean notifyOnline = cfg.optBoolean("notifyOnline", true);
 
-        List<String> channels = new ArrayList<>();
-        String activeCode = cfg.optString("channelCode", "").trim();
-        if (!activeCode.isEmpty()) {
-            channels.add(activeCode);
-        }
-        JSONArray savedArr = cfg.optJSONArray("savedChannels");
-        if (savedArr != null) {
-            for (int i = 0; i < savedArr.length() && channels.size() < 4; i++) {
-                String c = savedArr.optString(i, "").trim();
-                if (!c.isEmpty() && !channels.contains(c)) {
-                    channels.add(c);
-                }
-            }
-        }
-        if (channels.isEmpty()) {
+        if (MainActivity.isAppInForeground) {
             return true;
         }
 
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        boolean userViewingChatNow = MainActivity.isAppInForeground && MainActivity.isChatScreenVisible;
+        long backoffUntil = prefs.getLong(KEY_QUOTA_BACKOFF_UNTIL, 0L);
+        if (System.currentTimeMillis() < backoffUntil) {
+            return true;
+        }
 
-        for (String channelCode : channels) {
-            seedChannelTimestampIfMissing(ctx, channelCode);
-            long lastSeenTs = prefs.getLong("last_msg_ts_" + channelCode, System.currentTimeMillis());
+        String targetChannel = cfg.optString("channelCode", "").trim();
+        if (targetChannel.isEmpty()) {
+            JSONArray savedArr = cfg.optJSONArray("savedChannels");
+            if (savedArr != null && savedArr.length() > 0) {
+                targetChannel = savedArr.optString(0, "").trim();
+            }
+        }
+        if (targetChannel.isEmpty()) {
+            return true;
+        }
 
-            try {
-                pollChannelMessages(
+        seedChannelTimestampIfMissing(ctx, targetChannel);
+        long lastSeenTs = prefs.getLong("last_msg_ts_" + targetChannel, System.currentTimeMillis());
+
+        try {
+            pollChannelMessages(
+                    ctx,
+                    prefs,
+                    projectId,
+                    databaseId,
+                    apiKey,
+                    targetChannel,
+                    guestId,
+                    lastSeenTs,
+                    panelNotif,
+                    chatPreview,
+                    discreetMode,
+                    vibration
+            );
+
+            if (checkMembers && notifyOnline) {
+                pollChannelMembers(
                         ctx,
-                        prefs,
                         projectId,
                         databaseId,
                         apiKey,
-                        channelCode,
+                        targetChannel,
                         guestId,
-                        lastSeenTs,
-                        panelNotif && !userViewingChatNow,
-                        chatPreview,
+                        panelNotif,
                         discreetMode,
                         vibration
                 );
-            } catch (Throwable ignored) {
             }
-
-            if (checkMembers && notifyOnline) {
-                try {
-                    pollChannelMembers(
-                            ctx,
-                            projectId,
-                            databaseId,
-                            apiKey,
-                            channelCode,
-                            guestId,
-                            panelNotif && !userViewingChatNow,
-                            discreetMode,
-                            vibration
-                    );
-                } catch (Throwable ignored) {
-                }
-            }
+        } catch (QuotaExceededException qex) {
+            prefs.edit()
+                    .putLong(KEY_QUOTA_BACKOFF_UNTIL, System.currentTimeMillis() + QUOTA_BACKOFF_MS)
+                    .apply();
+        } catch (Throwable ignored) {
         }
 
         return true;
@@ -396,17 +399,28 @@ public class LudoStarNotificationService extends Service {
                 + projectId + "/databases/" + encodedDb
                 + "/documents/channels/" + encodedCode + ":runQuery?key=" + encodedKey;
 
+        String initKey = "init_" + channelCode;
+        boolean initialized = prefs.getBoolean(initKey, false);
+
         JSONObject queryRoot = new JSONObject();
         JSONObject structuredQuery = new JSONObject();
         JSONArray fromArr = new JSONArray();
         fromArr.put(new JSONObject().put("collectionId", "messages"));
         structuredQuery.put("from", fromArr);
+        if (initialized) {
+            long querySinceTs = Math.max(0L, lastSeenTs - 120_000L);
+            JSONObject fieldFilter = new JSONObject()
+                    .put("field", new JSONObject().put("fieldPath", "createdAtMs"))
+                    .put("op", "GREATER_THAN")
+                    .put("value", new JSONObject().put("integerValue", String.valueOf(querySinceTs)));
+            structuredQuery.put("where", new JSONObject().put("fieldFilter", fieldFilter));
+        }
         JSONArray orderArr = new JSONArray();
         orderArr.put(new JSONObject()
                 .put("field", new JSONObject().put("fieldPath", "createdAtMs"))
                 .put("direction", "DESCENDING"));
         structuredQuery.put("orderBy", orderArr);
-        structuredQuery.put("limit", 10);
+        structuredQuery.put("limit", 5);
         queryRoot.put("structuredQuery", structuredQuery);
         String bodyJson = queryRoot.toString();
 
@@ -417,9 +431,7 @@ public class LudoStarNotificationService extends Service {
         long maxTs = lastSeenTs;
         List<JSONObject> newIncoming = new ArrayList<>();
 
-        String initKey = "init_" + channelCode;
         String seenKey = "seen_ids_" + channelCode;
-        boolean initialized = prefs.getBoolean(initKey, false);
 
         List<String> persistedSeenList = new ArrayList<>();
         Set<String> persistedSeenSet = new HashSet<>();
@@ -522,7 +534,7 @@ public class LudoStarNotificationService extends Service {
             String title;
             String body;
             if (discreetMode) {
-                title = "Ludo Star";
+                title = "Ludo Star 2";
                 body = "Your bonus turn is ready! Tap to roll the dice.";
             } else if (!chatPreview) {
                 title = senderName;
@@ -567,7 +579,7 @@ public class LudoStarNotificationService extends Service {
         String encodedKey = URLEncoder.encode(apiKey, "UTF-8");
         String endpoint = "https://firestore.googleapis.com/v1/projects/"
                 + projectId + "/databases/" + encodedDb
-                + "/documents/channels/" + encodedCode + "/members?pageSize=10&key=" + encodedKey;
+                + "/documents/channels/" + encodedCode + "/members?pageSize=3&key=" + encodedKey;
 
         String resp = httpRequest("GET", endpoint, null);
         if (resp == null || resp.isEmpty()) return;
@@ -593,7 +605,7 @@ public class LudoStarNotificationService extends Service {
             memberOnlineCache.put(cacheKey, online);
 
             if (prev != null && !prev && online && allowSystemPopup) {
-                String title = discreetMode ? "Ludo Star" : memberName + " is online";
+                String title = discreetMode ? "Ludo Star 2" : memberName + " is online";
                 String body = discreetMode
                         ? "A friend joined the match table!"
                         : "Came online in chat";
@@ -621,6 +633,21 @@ public class LudoStarNotificationService extends Service {
             }
 
             int status = conn.getResponseCode();
+            if (status == 429 || status == 403) {
+                String errText = "";
+                try (InputStream es = conn.getErrorStream()) {
+                    if (es != null) {
+                        byte[] buf = new byte[512];
+                        int n = es.read(buf);
+                        if (n > 0) errText = new String(buf, 0, n, StandardCharsets.UTF_8);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (status == 429 || errText.contains("RESOURCE_EXHAUSTED") || errText.contains("Quota")) {
+                    throw new QuotaExceededException();
+                }
+                return null;
+            }
             if (status < 200 || status >= 300) {
                 return null;
             }

@@ -1,6 +1,6 @@
 {
-  "appId": "com.ludostar.app",
-  "appName": "Ludo Star",
+  "appId": "com.ludostar2.app",
+  "appName": "Ludo Star 2",
   "webDir": "dist",
   "server": {
     "androidScheme": "https"

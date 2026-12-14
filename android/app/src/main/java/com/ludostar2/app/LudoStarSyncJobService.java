@@ -1,4 +1,4 @@
-package com.ludostar.app;
+package com.ludostar2.app;
 
 import android.app.job.JobInfo;
 import android.app.job.JobParameters;

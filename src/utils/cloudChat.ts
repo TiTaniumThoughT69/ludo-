@@ -16,18 +16,39 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db, handleFirestoreError, isFirestoreQuotaError, OperationType } from '../firebase';
 import { ChatMember, ChatMessage, ChatReplyTarget } from '../types';
 
 export const MAX_CHANNEL_MEMBERS = 3;
 const FIRESTORE_MEDIA_PREFIX = 'firestore://';
-const FIRESTORE_CHUNK_RAW_BYTES = 380 * 1024; // ~507KB base64 per chunk, well below 1MB doc limit
-export const MAX_FIRESTORE_MEDIA_BYTES = 10.5 * 1024 * 1024; // 10.5MB cap (<= 29 chunks, <= 15MB rule)
+const FIRESTORE_CHUNK_RAW_BYTES = 500 * 1024; // ~667KB base64 per chunk, safely below 750KB/1MB rule limits
+export const MAX_FIRESTORE_MEDIA_BYTES = 14.5 * 1024 * 1024; // 14.5MB cap (<= 29 chunks, <= 15MB rule)
+
+const CAPACITY_CACHE_TTL_MS = 45_000;
+const QUOTA_COOLDOWN_MS = 60_000;
 
 const cloudMediaObjectUrlCache = new Map<string, string>();
 const cloudMediaBlobCache = new Map<string, Blob>();
 const cloudMediaDataUrlCache = new Map<string, string>();
 const cloudMediaLoadingPromises = new Map<string, Promise<string>>();
+const channelCapacityCache = new Map<string, { info: CloudChannelInfo; expiresAt: number }>();
+let quotaCooldownUntilMs = 0;
+
+export function markFirestoreQuotaCooldown(durationMs = QUOTA_COOLDOWN_MS): void {
+  quotaCooldownUntilMs = Math.max(quotaCooldownUntilMs, Date.now() + durationMs);
+}
+
+export function isFirestoreQuotaCooldownActive(): boolean {
+  return Date.now() < quotaCooldownUntilMs;
+}
+
+export function invalidateChannelCapacityCache(channelCode?: string): void {
+  if (!channelCode) {
+    channelCapacityCache.clear();
+    return;
+  }
+  channelCapacityCache.delete(normalizeChannelCode(channelCode));
+}
 
 export type MediaKindHint = 'photo' | 'video' | 'voice';
 
@@ -54,6 +75,76 @@ export function normalizePlayableMimeType(
   if (expectedKind === 'voice') return 'audio/webm';
   if (expectedKind === 'photo') return 'image/jpeg';
   return clean || 'application/octet-stream';
+}
+
+export function sniffMimeFromBytes(
+  bytes: Uint8Array,
+  rawMime?: string,
+  expectedKind?: MediaKindHint
+): string {
+  if (bytes.length >= 12) {
+    // EBML header -> WebM or Matroska (MKV)
+    if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+      const scanLen = Math.min(bytes.length, 96);
+      let headerAscii = '';
+      for (let i = 4; i < scanLen; i++) {
+        const c = bytes[i];
+        if (c >= 32 && c <= 126) headerAscii += String.fromCharCode(c).toLowerCase();
+      }
+      if (headerAscii.includes('matroska')) {
+        return 'video/x-matroska';
+      }
+      if (expectedKind === 'voice' || (rawMime && rawMime.toLowerCase().startsWith('audio/'))) {
+        return 'audio/webm';
+      }
+      return 'video/webm';
+    }
+
+    // ISO Base Media File Format ('ftyp' at offset 4) -> MP4 / M4A / MOV / 3GP
+    if (
+      bytes[4] === 0x66 &&
+      bytes[5] === 0x74 &&
+      bytes[6] === 0x79 &&
+      bytes[7] === 0x70
+    ) {
+      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
+      if (brand === 'm4a ' || expectedKind === 'voice') {
+        return 'audio/mp4';
+      }
+      if (brand.startsWith('3g')) {
+        return 'video/3gpp';
+      }
+      return 'video/mp4';
+    }
+
+    // Ogg container ('OggS')
+    if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+      return expectedKind === 'voice' ? 'audio/ogg' : 'video/ogg';
+    }
+
+    // RIFF container -> AVI or WebP
+    if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
+      const tag = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+      if (tag === 'AVI ') return 'video/x-msvideo';
+      if (tag === 'WEBP') return 'image/webp';
+    }
+
+    // JPEG / PNG / GIF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return 'image/png';
+    }
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return 'image/gif';
+    }
+
+    // FLV
+    if (bytes[0] === 0x46 && bytes[1] === 0x4c && bytes[2] === 0x56) {
+      return 'video/x-flv';
+    }
+  }
+
+  return normalizePlayableMimeType(rawMime, expectedKind);
 }
 
 export function normalizeChannelCode(raw: string): string {
@@ -110,7 +201,8 @@ function toMillis(val: unknown): number | null {
 
 export async function checkCloudChannelCapacity(
   channelCode: string,
-  guestId: string
+  guestId: string,
+  options?: { bypassCache?: boolean }
 ): Promise<CloudChannelInfo> {
   const code = normalizeChannelCode(channelCode);
   const cleanGuestId = sanitizeDeviceGuestId(guestId);
@@ -118,31 +210,87 @@ export async function checkCloudChannelCapacity(
     throw new Error('Channel code must be at least 2 characters.');
   }
 
+  const cacheKey = `${code}:${cleanGuestId}`;
+  if (!options?.bypassCache) {
+    const cached = channelCapacityCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.info;
+    }
+  }
+
   const path = `channels/${code}`;
   try {
     const snap = await getDoc(doc(db, 'channels', code));
+    let info: CloudChannelInfo;
     if (!snap.exists()) {
-      return {
+      info = {
         channelCode: code,
         memberCount: 0,
         maxMembers: MAX_CHANNEL_MEMBERS,
         isFull: false,
         alreadyMember: false,
       };
+    } else {
+      const memberIds: string[] = Array.isArray(snap.data().memberIds)
+        ? snap.data().memberIds.map(String)
+        : [];
+      const alreadyMember = memberIds.includes(cleanGuestId);
+      info = {
+        channelCode: code,
+        memberCount: memberIds.length,
+        maxMembers: MAX_CHANNEL_MEMBERS,
+        isFull: !alreadyMember && memberIds.length >= MAX_CHANNEL_MEMBERS,
+        alreadyMember,
+      };
     }
-    const memberIds: string[] = Array.isArray(snap.data().memberIds)
-      ? snap.data().memberIds.map(String)
-      : [];
+    channelCapacityCache.set(cacheKey, { info, expiresAt: Date.now() + CAPACITY_CACHE_TTL_MS });
+    return info;
+  } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaCooldown();
+    }
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function checkCloudChannelCapacityOptional(
+  channelCode: string,
+  guestId: string
+): Promise<CloudChannelInfo | null> {
+  const code = normalizeChannelCode(channelCode);
+  const cleanGuestId = sanitizeDeviceGuestId(guestId);
+  if (code.length < 2) return null;
+
+  const cacheKey = `${code}:${cleanGuestId}`;
+  const cached = channelCapacityCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.info;
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return null;
+  }
+
+  try {
+    const snap = await getDoc(doc(db, 'channels', code));
+    const memberIds: string[] =
+      snap.exists() && Array.isArray(snap.data().memberIds)
+        ? snap.data().memberIds.map(String)
+        : [];
     const alreadyMember = memberIds.includes(cleanGuestId);
-    return {
+    const info: CloudChannelInfo = {
       channelCode: code,
       memberCount: memberIds.length,
       maxMembers: MAX_CHANNEL_MEMBERS,
       isFull: !alreadyMember && memberIds.length >= MAX_CHANNEL_MEMBERS,
       alreadyMember,
     };
+    channelCapacityCache.set(cacheKey, { info, expiresAt: Date.now() + CAPACITY_CACHE_TTL_MS });
+    return info;
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaCooldown();
+    }
+    return null;
   }
 }
 
@@ -245,6 +393,7 @@ export async function joinCloudChannel(params: {
     }
 
     await batch.commit();
+    invalidateChannelCapacityCache(code);
 
     return {
       channelCode: code,
@@ -253,6 +402,9 @@ export async function joinCloudChannel(params: {
       vanishTimerSec,
     };
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaCooldown();
+    }
     if (error instanceof Error && error.message.includes('is full')) {
       throw error;
     }
@@ -287,6 +439,40 @@ export async function leaveCloudChannel(params: {
       batch.delete(doc(db, 'channels', code, 'members', cleanGuestId));
     }
     await batch.commit();
+    invalidateChannelCapacityCache(code);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function kickCloudMember(params: {
+  channelCode: string;
+  targetGuestId: string;
+}): Promise<void> {
+  const code = normalizeChannelCode(params.channelCode);
+  const cleanTargetId = sanitizeDeviceGuestId(params.targetGuestId);
+  if (!code || !cleanTargetId) return;
+
+  const path = `channels/${code}`;
+  try {
+    const channelRef = doc(db, 'channels', code);
+    const channelSnap = await getDoc(channelRef);
+    if (!channelSnap.exists()) return;
+
+    const memberIds: string[] = Array.isArray(channelSnap.data().memberIds)
+      ? channelSnap.data().memberIds.map(String)
+      : [];
+
+    const batch = writeBatch(db);
+    if (memberIds.includes(cleanTargetId)) {
+      batch.update(channelRef, {
+        memberIds: arrayRemove(cleanTargetId),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.delete(doc(db, 'channels', code, 'members', cleanTargetId));
+    await batch.commit();
+    invalidateChannelCapacityCache(code);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -324,7 +510,7 @@ export async function updateCloudMemberTyping(params: {
   if (!code) return;
   try {
     await updateDoc(doc(db, 'channels', code, 'members', cleanGuestId), {
-      typingUntilMs: params.isTyping ? Date.now() + 4800 : 0,
+      typingUntilMs: params.isTyping ? Date.now() + 6500 : 0,
       lastSeenAt: serverTimestamp(),
     });
   } catch {
@@ -483,7 +669,7 @@ export async function uploadMediaToCloud(params: {
 }): Promise<{ mediaId: string; mediaUrl: string; mimeType: string }> {
   const code = normalizeChannelCode(params.channelCode);
   const cleanSenderId = sanitizeDeviceGuestId(params.senderId);
-  const cleanMime = (params.mimeType || params.blob.type || 'application/octet-stream')
+  const rawCleanMime = (params.mimeType || params.blob.type || 'application/octet-stream')
     .split(';')[0]
     .trim()
     .toLowerCase();
@@ -492,11 +678,12 @@ export async function uploadMediaToCloud(params: {
     throw new Error('Cannot send an empty media file.');
   }
   if (params.blob.size > MAX_FIRESTORE_MEDIA_BYTES) {
-    throw new Error('Media is too large for cloud backup (keep videos/files under 10MB).');
+    throw new Error('Media is too large for cloud backup (keep videos/files under 14.5MB).');
   }
 
   const mediaId = sanitizeDeviceGuestId(generateUuid());
   const bytes = new Uint8Array(await params.blob.arrayBuffer());
+  const cleanMime = sniffMimeFromBytes(bytes, rawCleanMime);
   const chunks: string[] = [];
   for (let offset = 0; offset < bytes.length; offset += FIRESTORE_CHUNK_RAW_BYTES) {
     const slice = bytes.subarray(offset, Math.min(offset + FIRESTORE_CHUNK_RAW_BYTES, bytes.length));
@@ -504,7 +691,7 @@ export async function uploadMediaToCloud(params: {
   }
 
   if (chunks.length > 30) {
-    throw new Error('Media has too many chunks (max 10MB).');
+    throw new Error('Media has too many chunks (max 14.5MB).');
   }
 
   const headerRef = doc(db, 'channels', code, 'media', mediaId);
@@ -604,8 +791,9 @@ export async function resolveCloudMediaUrl(
     if (!headerSnap.exists()) {
       throw new Error('Media expired or removed');
     }
-    const rawMime = String(headerSnap.data().mimeType || 'application/octet-stream');
-    const mimeType = normalizePlayableMimeType(rawMime, expectedKind);
+    const headerData = headerSnap.data();
+    const rawMime = String(headerData.mimeType || 'application/octet-stream');
+    const expectedChunkCount = Number(headerData.chunkCount || 0);
 
     const chunksSnap = await getDocs(
       query(
@@ -614,6 +802,10 @@ export async function resolveCloudMediaUrl(
         limit(30)
       )
     );
+    if (expectedChunkCount > 0 && chunksSnap.docs.length < expectedChunkCount) {
+      throw new Error('Media download incomplete. Please retry.');
+    }
+
     const partBuffers: Uint8Array[] = [];
     let totalLen = 0;
     for (const d of chunksSnap.docs) {
@@ -624,6 +816,10 @@ export async function resolveCloudMediaUrl(
         totalLen += arr.length;
       }
     }
+    if (totalLen === 0) {
+      throw new Error('Media content empty');
+    }
+
     const combined = new Uint8Array(totalLen);
     let offset = 0;
     for (const arr of partBuffers) {
@@ -631,6 +827,7 @@ export async function resolveCloudMediaUrl(
       offset += arr.length;
     }
 
+    const mimeType = sniffMimeFromBytes(combined, rawMime, expectedKind);
     const blob = new Blob([combined], { type: mimeType });
     const objectUrl = URL.createObjectURL(blob);
     cloudMediaBlobCache.set(mediaUrl, blob);
@@ -720,16 +917,27 @@ export function subscribeToChannelRealtime(
     onMembers: (members: ChatMember[]) => void;
     onMessages: (messages: ChatMessage[]) => void;
     onError?: (err: unknown) => void;
+  },
+  options?: {
+    messageLimit?: number;
   }
 ): () => void {
   const code = normalizeChannelCode(channelCode);
+  const messageLimit = Math.max(1, Math.min(100, options?.messageLimit ?? 50));
   let unsubMembers: (() => void) | null = null;
   let unsubMessages: (() => void) | null = null;
+
+  const forwardError = (error: unknown) => {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaCooldown();
+    }
+    callbacks.onError?.(error);
+  };
 
   const attachSubListeners = () => {
     if (!unsubMembers) {
       unsubMembers = onSnapshot(
-        query(collection(db, 'channels', code, 'members'), limit(10)),
+        query(collection(db, 'channels', code, 'members'), limit(MAX_CHANNEL_MEMBERS + 2)),
         (snap) => {
           const list: ChatMember[] = snap.docs.map((d) => {
             const data = d.data();
@@ -752,9 +960,7 @@ export function subscribeToChannelRealtime(
           });
           callbacks.onMembers(list);
         },
-        (error) => {
-          callbacks.onError?.(error);
-        }
+        forwardError
       );
     }
 
@@ -762,8 +968,8 @@ export function subscribeToChannelRealtime(
       unsubMessages = onSnapshot(
         query(
           collection(db, 'channels', code, 'messages'),
-          orderBy('createdAtMs', 'asc'),
-          limit(150)
+          orderBy('createdAtMs', 'desc'),
+          limit(messageLimit)
         ),
         (snap) => {
           const list: ChatMessage[] = snap.docs.map((d) => {
@@ -804,11 +1010,10 @@ export function subscribeToChannelRealtime(
               seenBy: Array.isArray(data.seenBy) ? data.seenBy.map(String) : [],
             };
           });
-          callbacks.onMessages(list);
+          // Reverse descending query slice back to chronological ascending order
+          callbacks.onMessages(list.reverse());
         },
-        (error) => {
-          callbacks.onError?.(error);
-        }
+        forwardError
       );
     }
   };
@@ -835,9 +1040,7 @@ export function subscribeToChannelRealtime(
       });
       attachSubListeners();
     },
-    (error) => {
-      callbacks.onError?.(error);
-    }
+    forwardError
   );
 
   return () => {

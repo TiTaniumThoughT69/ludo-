@@ -28,6 +28,7 @@ import {
   Smartphone,
   Timer,
   Trash2,
+  UserX,
   Users,
   Vibrate,
   Video,
@@ -67,17 +68,19 @@ import {
 } from '../utils/notifications';
 import { soundFX } from '../utils/sound';
 import { getApiUrl, getServerBaseUrl, getWsUrl, resolveMediaUrl } from '../utils/network';
+import { getFriendlyFirestoreErrorMessage, isFirestoreQuotaError } from '../firebase';
 import {
-  checkCloudChannelCapacity,
   clearCloudMessages,
   deleteCloudMessages,
   deleteSingleCloudMedia,
   generateUuid,
-  getCloudMediaDataUrlFallback,
   isFirestoreMediaUrl,
+  isFirestoreQuotaCooldownActive,
   joinCloudChannel,
+  kickCloudMember,
   leaveCloudChannel,
   markCloudMessagesSeen,
+  markFirestoreQuotaCooldown,
   MAX_CHANNEL_MEMBERS,
   MAX_FIRESTORE_MEDIA_BYTES,
   MediaKindHint,
@@ -175,9 +178,12 @@ function extractVideoPosterOnce(videoSrc: string): Promise<string | null> {
 
     const cleanup = () => {
       try {
+        video.onloadedmetadata = null;
+        video.onseeked = null;
+        video.onloadeddata = null;
+        video.onerror = null;
         video.pause();
         video.removeAttribute('src');
-        video.load();
       } catch {
         // ignore cleanup error
       }
@@ -194,7 +200,7 @@ function extractVideoPosterOnce(videoSrc: string): Promise<string | null> {
       resolve(poster);
     };
 
-    const timerId = window.setTimeout(() => finish(null), 3500);
+    const timerId = window.setTimeout(() => finish(null), 2000);
 
     const capture = () => {
       try {
@@ -224,7 +230,7 @@ function extractVideoPosterOnce(videoSrc: string): Promise<string | null> {
     };
 
     video.onloadedmetadata = () => {
-      if (video.readyState >= 2) {
+      if (video.readyState >= 2 && video.videoWidth > 0) {
         capture();
         return;
       }
@@ -599,6 +605,24 @@ const CloudVideoThumbnail: React.FC<{
   );
 };
 
+function isNativeExoOnlyVideo(mimeType?: string, mediaUrl?: string): boolean {
+  const m = (mimeType || '').toLowerCase();
+  if (
+    m.includes('matroska') ||
+    m.includes('msvideo') ||
+    m.includes('avi') ||
+    m.includes('3gpp') ||
+    m.includes('x-flv') ||
+    m.includes('ms-wmv') ||
+    m.includes('mp2t') ||
+    m.includes('video/mpeg')
+  ) {
+    return true;
+  }
+  const u = (mediaUrl || '').toLowerCase();
+  return /\.(mkv|avi|3gp|flv|wmv|ts|mts|m2ts|mpeg|mpg)(\?|#|$)/.test(u);
+}
+
 const CloudVideo: React.FC<{
   mediaUrl?: string;
   mimeType?: string;
@@ -614,24 +638,22 @@ const CloudVideo: React.FC<{
   const [effectiveSrc, setEffectiveSrc] = useState<string | undefined>(resolvedSrc);
   const [nativePreparedUrl, setNativePreparedUrl] = useState<string | null>(null);
   const [detectedMime, setDetectedMime] = useState<string>(mimeType || 'video/mp4');
-  const [nativePrepareAttempted, setNativePrepareAttempted] = useState(false);
-  const [dataFallbackAttempted, setDataFallbackAttempted] = useState(false);
   const [preparingPlayer, setPreparingPlayer] = useState(false);
   const [playbackError, setPlaybackError] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(Boolean(muted));
+  const triedNativeHttpInlineRef = useRef(false);
   const autoLaunchedNativeRef = useRef(false);
 
   useEffect(() => {
     setEffectiveSrc(resolvedSrc);
     setNativePreparedUrl(null);
     setDetectedMime(mimeType || 'video/mp4');
-    setNativePrepareAttempted(false);
-    setDataFallbackAttempted(false);
     setPreparingPlayer(false);
     setPlaybackError(false);
     setIsPlaying(false);
     setIsMuted(Boolean(muted));
+    triedNativeHttpInlineRef.current = false;
     autoLaunchedNativeRef.current = false;
   }, [resolvedSrc, mediaUrl, mimeType, muted]);
 
@@ -647,7 +669,7 @@ const CloudVideo: React.FC<{
       effectiveSrc || resolvedSrc,
       'video'
     );
-    const finalMime = mimeType || blobMime || 'video/mp4';
+    const finalMime = blobMime || mimeType || 'video/mp4';
     setDetectedMime(finalMime);
     const ext = mimeToFileExt(finalMime, 'video');
     const url = await prepareNativeMediaPlayback(
@@ -662,38 +684,42 @@ const CloudVideo: React.FC<{
     return { url, mime: finalMime };
   }, [nativePreparedUrl, detectedMime, mediaUrl, effectiveSrc, resolvedSrc, mimeType]);
 
-  // On Android APK, promote blob:/data: video sources straight to the local 127.0.0.1 HTTP Range server
+  // On Android APK, pre-cache video onto native storage in background so HD Player & Save respond instantly
   useEffect(() => {
-    if (!isNativeAndroid() || !resolvedSrc || nativePrepareAttempted) return;
+    if (!isNativeAndroid() || !resolvedSrc) return;
     if (resolvedSrc.startsWith('http://127.0.0.1:') || resolvedSrc.startsWith('http://localhost:')) {
       setNativePreparedUrl(resolvedSrc);
-      setNativePrepareAttempted(true);
       return;
     }
 
     let cancelled = false;
-    setNativePrepareAttempted(true);
-    setPreparingPlayer(true);
+    const exoOnly = isNativeExoOnlyVideo(mimeType, mediaUrl || resolvedSrc);
+    if (exoOnly) {
+      setPlaybackError(true);
+      setPreparingPlayer(true);
+    }
 
     void ensureNativeHttpUrl()
-      .then(({ url }) => {
+      .then(({ url, mime }) => {
         if (cancelled) return;
-        if (url) {
-          setEffectiveSrc(url);
-          setPlaybackError(false);
+        if (exoOnly && url && !autoLaunchedNativeRef.current) {
+          autoLaunchedNativeRef.current = true;
+          openNativeVideoPlayer(url, title || 'Video', mime);
         }
       })
       .catch(() => {
-        // fallback handled if <video> errors
+        // Ignore background pre-cache failure; inline blob or retry handles it
       })
       .finally(() => {
-        if (!cancelled) setPreparingPlayer(false);
+        if (!cancelled && exoOnly) {
+          setPreparingPlayer(false);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [resolvedSrc, nativePrepareAttempted, ensureNativeHttpUrl]);
+  }, [resolvedSrc, mimeType, mediaUrl, title, ensureNativeHttpUrl]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -728,27 +754,29 @@ const CloudVideo: React.FC<{
     setPreparingPlayer(true);
     try {
       const { url, mime } = await ensureNativeHttpUrl();
-      const target = url || (effectiveSrc && /^https?:\/\//i.test(effectiveSrc) ? effectiveSrc : null);
+      const target =
+        url ||
+        (effectiveSrc && /^https?:\/\//i.test(effectiveSrc) ? effectiveSrc : null) ||
+        (resolvedSrc && /^https?:\/\//i.test(resolvedSrc) ? resolvedSrc : null);
       if (target) {
         openNativeVideoPlayer(target, title || 'Video', mime);
       }
     } catch {
-      // ignore; user can still Save/Retry
+      // ignore; user can still Retry or Save
     } finally {
       setPreparingPlayer(false);
     }
-  }, [ensureNativeHttpUrl, effectiveSrc, title]);
+  }, [ensureNativeHttpUrl, effectiveSrc, resolvedSrc, title]);
 
   const handleVideoFailure = useCallback(async () => {
-    if (preparingPlayer) return;
-
     if (isNativeAndroid()) {
       const alreadyUsingLocalHttp = Boolean(
         effectiveSrc &&
           (effectiveSrc.startsWith('http://127.0.0.1:') || effectiveSrc.startsWith('http://localhost:'))
       );
 
-      if (!alreadyUsingLocalHttp) {
+      if (!alreadyUsingLocalHttp && !triedNativeHttpInlineRef.current) {
+        triedNativeHttpInlineRef.current = true;
         setPreparingPlayer(true);
         try {
           const { url } = await ensureNativeHttpUrl();
@@ -773,50 +801,14 @@ const CloudVideo: React.FC<{
       return;
     }
 
-    if (dataFallbackAttempted) {
-      setPlaybackError(true);
-      return;
-    }
-    setDataFallbackAttempted(true);
-    setPreparingPlayer(true);
-    try {
-      const dataUrl = await getCloudMediaDataUrlFallback(mediaUrl, effectiveSrc, 'video');
-      setEffectiveSrc(dataUrl);
-      setPlaybackError(false);
-    } catch {
-      setPlaybackError(true);
-    } finally {
-      setPreparingPlayer(false);
-    }
-  }, [
-    preparingPlayer,
-    effectiveSrc,
-    ensureNativeHttpUrl,
-    launchNativePlayerFallback,
-    dataFallbackAttempted,
-    mediaUrl,
-  ]);
+    setPlaybackError(true);
+  }, [effectiveSrc, ensureNativeHttpUrl, launchNativePlayerFallback]);
 
-  // Proactively fall back if Android WebView stalls on blob: or slow container probing
-  useEffect(() => {
-    if (!effectiveSrc || playbackError || preparingPlayer) return;
-    if (!effectiveSrc.startsWith('blob:') && !isNativeAndroid()) return;
-    const timer = window.setTimeout(() => {
-      const vid = videoRef.current;
-      if (vid && vid.readyState === 0 && !vid.error) {
-        void handleVideoFailure();
-      }
-    }, 2600);
-    return () => window.clearTimeout(timer);
-  }, [effectiveSrc, playbackError, preparingPlayer, handleVideoFailure]);
-
-  if (loading || preparingPlayer) {
+  if (loading) {
     return (
       <div className="min-h-[200px] min-w-[220px] rounded-2xl bg-zinc-900 flex flex-col items-center justify-center gap-2 p-6">
         <Loader2 className="w-6 h-6 text-indigo-300 animate-spin" />
-        <span className="text-xs text-slate-300">
-          {preparingPlayer ? 'Preparing video player...' : 'Loading video...'}
-        </span>
+        <span className="text-xs text-slate-300">Loading video...</span>
       </div>
     );
   }
@@ -824,24 +816,31 @@ const CloudVideo: React.FC<{
   if (resolveError || !effectiveSrc || playbackError) {
     return (
       <div className="min-h-[190px] min-w-[240px] max-w-xs rounded-2xl bg-zinc-900 border border-white/10 flex flex-col items-center justify-center gap-3 p-5 text-center">
-        <Video className="w-8 h-8 text-rose-400" />
+        {preparingPlayer ? (
+          <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
+        ) : (
+          <Video className="w-8 h-8 text-rose-400" />
+        )}
         <div className="text-xs text-slate-300">
           {resolveError
             ? 'Video unavailable or expired.'
+            : preparingPlayer
+            ? 'Opening HD Player...'
             : isNativeAndroid()
             ? 'Tap below to play this video in the built-in HD Player.'
-            : 'Could not play this video format directly.'}
+            : 'Browser cannot decode this video format inline. You can Retry or Save to play locally.'}
         </div>
         {!resolveError && effectiveSrc && (
           <div className="flex flex-wrap items-center justify-center gap-2">
             {isNativeAndroid() && (
               <button
                 type="button"
+                disabled={preparingPlayer}
                 onClick={() => void launchNativePlayerFallback()}
-                className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-xs font-bold text-slate-950 flex items-center gap-1.5 shadow-md"
+                className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-xs font-bold text-slate-950 flex items-center gap-1.5 shadow-md"
               >
                 <Play className="w-3.5 h-3.5 fill-slate-950" />
-                <span>Play Video (HD Player)</span>
+                <span>{preparingPlayer ? 'Opening...' : 'Play Video (HD Player)'}</span>
               </button>
             )}
             <button
@@ -851,9 +850,7 @@ const CloudVideo: React.FC<{
                 if (isNativeAndroid()) {
                   autoLaunchedNativeRef.current = false;
                 }
-                if (!dataFallbackAttempted && !isNativeAndroid()) {
-                  void handleVideoFailure();
-                } else if (videoRef.current) {
+                if (videoRef.current) {
                   videoRef.current.load();
                   void tryStartPlayback();
                 }
@@ -873,7 +870,7 @@ const CloudVideo: React.FC<{
                       effectiveSrc,
                       'video'
                     );
-                    const finalMime = mimeType || bMime || 'video/mp4';
+                    const finalMime = bMime || mimeType || 'video/mp4';
                     const ext = mimeToFileExt(finalMime, 'video');
                     const fileName = `LudoStar_video_${Date.now()}.${ext}`;
                     if (isNativeAndroid()) {
@@ -962,12 +959,17 @@ const CloudVideo: React.FC<{
       {controls && isNativeAndroid() && (
         <button
           type="button"
+          disabled={preparingPlayer}
           onClick={() => void launchNativePlayerFallback()}
           aria-label="Open in HD Player"
-          className="absolute top-3 left-3 px-3 py-1.5 rounded-full bg-black/75 hover:bg-black/90 border border-white/25 text-xs font-semibold text-white flex items-center gap-1.5 shadow-lg"
+          className="absolute top-3 left-3 px-3 py-1.5 rounded-full bg-black/75 hover:bg-black/90 disabled:opacity-60 border border-white/25 text-xs font-semibold text-white flex items-center gap-1.5 shadow-lg"
         >
-          <Video className="w-3.5 h-3.5 text-emerald-300" />
-          <span>HD Player</span>
+          {preparingPlayer ? (
+            <Loader2 className="w-3.5 h-3.5 text-emerald-300 animate-spin" />
+          ) : (
+            <Video className="w-3.5 h-3.5 text-emerald-300" />
+          )}
+          <span>{preparingPlayer ? 'Opening...' : 'HD Player'}</span>
         </button>
       )}
 
@@ -1007,6 +1009,12 @@ const CloudAudio: React.FC<{
   autoPlay?: boolean;
 }> = ({ mediaUrl, className, autoPlay }) => {
   const { src, loading, error } = useResolvedMediaSrc(mediaUrl, 'voice');
+  const [playErr, setPlayErr] = useState(false);
+
+  useEffect(() => {
+    setPlayErr(false);
+  }, [src, mediaUrl]);
+
   if (loading) {
     return (
       <div className="h-8 flex items-center gap-2 text-[11px] text-slate-300">
@@ -1015,10 +1023,32 @@ const CloudAudio: React.FC<{
       </div>
     );
   }
-  if (error || !src) {
-    return <span className="text-[11px] text-slate-400">Audio unavailable</span>;
+  if (error || !src || playErr) {
+    return (
+      <div className="flex items-center gap-2 text-[11px] text-slate-300">
+        <span>Audio unavailable</span>
+        {src && playErr && (
+          <button
+            type="button"
+            onClick={() => setPlayErr(false)}
+            className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white font-semibold"
+          >
+            Retry
+          </button>
+        )}
+      </div>
+    );
   }
-  return <audio src={src} autoPlay={autoPlay} controls preload="metadata" className={className} />;
+  return (
+    <audio
+      src={src}
+      autoPlay={autoPlay}
+      controls
+      preload="metadata"
+      onError={() => setPlayErr(true)}
+      className={className}
+    />
+  );
 };
 
 function buildReplyTarget(msg: ChatMessage): ChatReplyTarget {
@@ -1331,6 +1361,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [showNotifModal, setShowNotifModal] = useState(false);
   const [showClearModal, setShowClearModal] = useState(false);
   const [showLeaveModal, setShowLeaveModal] = useState(false);
+  const [kickTarget, setKickTarget] = useState<ChatMember | null>(null);
+  const [kickingMemberId, setKickingMemberId] = useState<string | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [nicknameInput, setNicknameInput] = useState(initialSavedName);
   const [nicknameSavedMsg, setNicknameSavedMsg] = useState<string | null>(null);
@@ -1339,6 +1371,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [pinRequired, setPinRequired] = useState<boolean>(() => isChatPinRequired());
   const [pinNotice, setPinNotice] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const skipPresenceOfflineRoomRef = useRef<string | null>(null);
 
   const guestNameRef = useRef(guestName);
   useEffect(() => {
@@ -1354,6 +1387,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   useEffect(() => {
     vanishModeRef.current = vanishMode;
   }, [vanishMode]);
+
+  const [usingServerFallback, setUsingServerFallback] = useState(false);
+  const usingServerFallbackRef = useRef(false);
+  usingServerFallbackRef.current = usingServerFallback;
 
   const [notifEnabled, setNotifEnabled] = useState<boolean>(() =>
     saved.notifEnabled !== undefined ? Boolean(saved.notifEnabled) : isNativeAndroid()
@@ -1553,6 +1590,62 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     versityMode,
   ]);
 
+  const canUseExpressFallback = !isNativeAndroid() || Boolean(getServerBaseUrl());
+
+  const joinViaExpressFallback = useCallback(
+    async (targetCode: string, displayName: string, timerSec: number) => {
+      const res = await fetch(getApiUrl('/api/chat/channel/join'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          guestId: effectiveGuestId,
+          displayName,
+          roomCode: targetCode,
+          vanishTimerSec: timerSec,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        roomCode?: string;
+        memberCount?: number;
+        vanishMode?: boolean;
+        vanishTimerSec?: number;
+        messages?: ChatMessage[];
+      };
+      if (!res.ok || !json.ok || !json.roomCode) {
+        throw new Error(json.error || 'Could not join channel.');
+      }
+      setUsingServerFallback(true);
+      usingServerFallbackRef.current = true;
+      setGuestName(displayName);
+      setJoinNickname(displayName);
+      guestNameRef.current = displayName;
+      setRoomCode(json.roomCode);
+      setRoomCodeInput(json.roomCode);
+      setVanishMode(Boolean(json.vanishMode));
+      setVanishTimerSec(
+        typeof json.vanishTimerSec === 'number' ? json.vanishTimerSec : timerSec
+      );
+      if (Array.isArray(json.messages)) {
+        setMessages(json.messages);
+      }
+      setChannelCounts((prev) => ({
+        ...prev,
+        [json.roomCode!]: {
+          memberCount: typeof json.memberCount === 'number' ? json.memberCount : 1,
+          maxMembers: MAX_CHANNEL_MEMBERS,
+          isFull: false,
+        },
+      }));
+      setSavedChannels((prev) =>
+        [json.roomCode!, ...prev.filter((c) => c !== json.roomCode!)].slice(0, 12)
+      );
+      setJoinedRoom(true);
+    },
+    [effectiveGuestId]
+  );
+
   // Auto-restore last joined channel on app reopen (no login required)
   useEffect(() => {
     const savedCode = saved.roomCode ? normalizeChannelCode(String(saved.roomCode)) : '';
@@ -1564,16 +1657,23 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     let cancelled = false;
     const restoreName =
       initialSavedName || `Guest ${effectiveGuestId.slice(-3).toUpperCase()}`;
+    const savedTimer = Number(saved.vanishTimerSec ?? 10);
 
     const boot = async () => {
       try {
+        if (isFirestoreQuotaCooldownActive() && canUseExpressFallback) {
+          await joinViaExpressFallback(savedCode, restoreName, savedTimer);
+          return;
+        }
         const joined = await joinCloudChannel({
           guestId: effectiveGuestId,
           displayName: restoreName,
           channelCode: savedCode,
-          vanishTimerSec: Number(saved.vanishTimerSec ?? 10),
+          vanishTimerSec: savedTimer,
         });
         if (cancelled) return;
+        setUsingServerFallback(false);
+        usingServerFallbackRef.current = false;
         setGuestName(restoreName);
         setJoinNickname(restoreName);
         guestNameRef.current = restoreName;
@@ -1587,9 +1687,30 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         setJoinedRoom(true);
       } catch (err) {
         if (cancelled) return;
+        if (isFirestoreQuotaError(err)) {
+          markFirestoreQuotaCooldown();
+          if (canUseExpressFallback) {
+            try {
+              await joinViaExpressFallback(savedCode, restoreName, savedTimer);
+              return;
+            } catch (fallbackErr) {
+              if (cancelled) return;
+              setRoomCode('');
+              setJoinedRoom(false);
+              setJoinError(
+                fallbackErr instanceof Error
+                  ? fallbackErr.message
+                  : getFriendlyFirestoreErrorMessage(err)
+              );
+              return;
+            }
+          }
+        }
         setRoomCode('');
         setJoinedRoom(false);
-        if (err instanceof Error && err.message.includes('is full')) {
+        if (isFirestoreQuotaError(err)) {
+          setJoinError(getFriendlyFirestoreErrorMessage(err));
+        } else if (err instanceof Error && err.message.includes('is full')) {
           setJoinError(err.message);
         } else {
           setJoinError('Could not reconnect automatically. Tap Open on your saved channel.');
@@ -1607,41 +1728,6 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Fetch member counts for saved channels when on the Join Channel screen
-  useEffect(() => {
-    if (joinedRoom || restoringChannel || savedChannels.length === 0) return;
-    let cancelled = false;
-    const loadCounts = async () => {
-      const entries = await Promise.all(
-        savedChannels.map(async (code) => {
-          try {
-            const info = await checkCloudChannelCapacity(code, effectiveGuestId);
-            return [
-              code,
-              {
-                memberCount: info.memberCount,
-                maxMembers: info.maxMembers,
-                isFull: info.isFull,
-              },
-            ] as const;
-          } catch {
-            return null;
-          }
-        })
-      );
-      if (cancelled) return;
-      const next: Record<string, { memberCount: number; maxMembers: number; isFull: boolean }> = {};
-      for (const item of entries) {
-        if (item) next[item[0]] = item[1];
-      }
-      setChannelCounts(next);
-    };
-    void loadCounts();
-    return () => {
-      cancelled = true;
-    };
-  }, [joinedRoom, restoringChannel, savedChannels, effectiveGuestId]);
 
   // Auto-scroll to bottom when messages, typing, or mobile soft-keyboard viewport change
   useEffect(() => {
@@ -1676,158 +1762,241 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     const prevOnlineByMember = new Map<string, boolean>();
     const prevTypingByMember = new Map<string, boolean>();
     let initialMembersLoaded = false;
+    let selfConfirmedInRoom = false;
 
     setConnected(typeof navigator === 'undefined' ? true : navigator.onLine);
     const handleOnlineStatus = () => setConnected(navigator.onLine);
     window.addEventListener('online', handleOnlineStatus);
     window.addEventListener('offline', handleOnlineStatus);
 
-    const activeName = guestNameRef.current.trim() || 'Guest';
-    void updateCloudMemberPresence({
-      channelCode: roomCode,
-      guestId: effectiveGuestId,
-      guestName: activeName,
-      online: document.visibilityState === 'visible',
-    });
+    const evictSelfFromRoom = () => {
+      skipPresenceOfflineRoomRef.current = roomCode;
+      try {
+        const raw = JSON.parse(localStorage.getItem(CHAT_PROFILE_KEY) || '{}') as Record<
+          string,
+          unknown
+        >;
+        raw.roomCode = '';
+        localStorage.setItem(CHAT_PROFILE_KEY, JSON.stringify(raw));
+      } catch {
+        // ignore storage failure
+      }
+      syncNativeNotificationConfig({ roomCode: '' });
+      setJoinedRoom(false);
+      setRoomCode('');
+      setRoomCodeInput('');
+      setMembers([]);
+      setMessages([]);
+      setReplyingTo(null);
+      setTypingUsers({});
+      setActiveSnap(null);
+      setShowSettingsModal(false);
+      setShowLeaveModal(false);
+      setKickTarget(null);
+      setJoinError(`You were removed from group ${roomCode}.`);
+    };
 
-    const unsubFirestore = subscribeToChannelRealtime(roomCode, {
-      onChannelConfig: (cfg) => {
-        setConnected(true);
-        setVanishMode(cfg.vanishMode);
-        setVanishTimerSec(cfg.vanishTimerSec);
-      },
-      onMembers: (list) => {
-        setConnected(true);
-        const now = Date.now();
-        const prefs = notifPrefsRef.current;
+    let unsubFirestore: (() => void) | null = null;
+    if (!usingServerFallback) {
+      const activeName = guestNameRef.current.trim() || 'Guest';
+      void updateCloudMemberPresence({
+        channelCode: roomCode,
+        guestId: effectiveGuestId,
+        guestName: activeName,
+        online: document.visibilityState === 'visible',
+      });
 
-        for (const m of list) {
-          if (m.guestId === effectiveGuestId) continue;
-          const wasOnline = prevOnlineByMember.get(m.guestId);
-          const wasTyping = prevTypingByMember.get(m.guestId) ?? false;
-          const isTypingNow = Boolean(m.typingUntilMs && m.typingUntilMs > now);
+      unsubFirestore = subscribeToChannelRealtime(
+        roomCode,
+        {
+          onChannelConfig: (cfg) => {
+            setConnected(true);
+            setVanishMode(cfg.vanishMode);
+            setVanishTimerSec(cfg.vanishTimerSec);
 
-          if (partnerTypingTimersRef.current[m.guestId]) {
-            clearTimeout(partnerTypingTimersRef.current[m.guestId]);
-            delete partnerTypingTimersRef.current[m.guestId];
-          }
+            if (cfg.memberIds.includes(effectiveGuestId)) {
+              selfConfirmedInRoom = true;
+              return;
+            }
+            if (selfConfirmedInRoom) {
+              evictSelfFromRoom();
+            }
+          },
+          onMembers: (list) => {
+            setConnected(true);
+            const now = Date.now();
+            const prefs = notifPrefsRef.current;
 
-          if (isTypingNow) {
-            setTypingUsers((prev) => ({ ...prev, [m.guestId]: m.guestName }));
-            const remaining = Math.max(800, (m.typingUntilMs || now) - now);
-            partnerTypingTimersRef.current[m.guestId] = window.setTimeout(() => {
-              setTypingUsers((prev) => {
-                if (!prev[m.guestId]) return prev;
-                const next = { ...prev };
-                delete next[m.guestId];
-                return next;
-              });
-            }, remaining);
-          } else {
-            setTypingUsers((prev) => {
-              if (!prev[m.guestId]) return prev;
-              const next = { ...prev };
-              delete next[m.guestId];
-              return next;
-            });
-          }
+            for (const m of list) {
+              if (m.guestId === effectiveGuestId) continue;
+              const wasOnline = prevOnlineByMember.get(m.guestId);
+              const wasTyping = prevTypingByMember.get(m.guestId) ?? false;
+              const isTypingNow = Boolean(m.typingUntilMs && m.typingUntilMs > now);
 
-          if (initialMembersLoaded && prefs.notifEnabled) {
-            if (wasOnline === false && m.online && prefs.notifyOnline) {
-              if (prefs.panelNotification && document.visibilityState === 'hidden') {
-                void showLocalBackgroundNotification(
-                  prefs.discreetMode ? 'Ludo Star' : m.guestName,
-                  prefs.discreetMode ? 'Your match room is ready!' : 'Joined the chat online',
-                  prefs.vibrationEnabled
-                );
-              } else if (document.visibilityState === 'visible') {
-                showChatAlert({
-                  id: `online-${m.guestId}-${now}`,
-                  kind: 'online',
-                  title: prefs.discreetMode ? 'Ludo Star' : m.guestName,
-                  body: prefs.discreetMode ? 'Friend joined match table!' : 'Came online now',
+              if (partnerTypingTimersRef.current[m.guestId]) {
+                clearTimeout(partnerTypingTimersRef.current[m.guestId]);
+                delete partnerTypingTimersRef.current[m.guestId];
+              }
+
+              if (isTypingNow) {
+                setTypingUsers((prev) => ({ ...prev, [m.guestId]: m.guestName }));
+                const remaining = Math.max(800, (m.typingUntilMs || now) - now);
+                partnerTypingTimersRef.current[m.guestId] = window.setTimeout(() => {
+                  setTypingUsers((prev) => {
+                    if (!prev[m.guestId]) return prev;
+                    const next = { ...prev };
+                    delete next[m.guestId];
+                    return next;
+                  });
+                }, remaining);
+              } else {
+                setTypingUsers((prev) => {
+                  if (!prev[m.guestId]) return prev;
+                  const next = { ...prev };
+                  delete next[m.guestId];
+                  return next;
                 });
               }
-            } else if (!wasTyping && isTypingNow && document.visibilityState === 'visible') {
-              showChatAlert({
-                id: `typing-${m.guestId}-${now}`,
-                kind: 'typing',
-                title: prefs.discreetMode ? 'Ludo Star' : m.guestName,
-                body: prefs.discreetMode ? 'Table update...' : 'Is typing a message...',
-              });
-            }
-          }
-        }
 
-        prevOnlineByMember.clear();
-        prevTypingByMember.clear();
-        for (const m of list) {
-          prevOnlineByMember.set(m.guestId, m.online);
-          prevTypingByMember.set(m.guestId, Boolean(m.typingUntilMs && m.typingUntilMs > now));
-        }
-        initialMembersLoaded = true;
-        setMembers(list);
-      },
-      onMessages: (list) => {
-        setConnected(true);
-        if (!initialMessagesLoaded) {
-          for (const m of list) knownMessageIds.add(m.id);
-          initialMessagesLoaded = true;
-          setMessages(list);
-          return;
-        }
-
-        const prefs = notifPrefsRef.current;
-        for (const incoming of list) {
-          if (knownMessageIds.has(incoming.id)) continue;
-          knownMessageIds.add(incoming.id);
-
-          if (incoming.senderId !== effectiveGuestId) {
-            setTypingUsers((prev) => {
-              if (!prev[incoming.senderId]) return prev;
-              const next = { ...prev };
-              delete next[incoming.senderId];
-              return next;
-            });
-
-            if (prefs.notifEnabled) {
-              soundFX.playMessageChime();
-              if (prefs.vibrationEnabled && typeof navigator !== 'undefined' && navigator.vibrate) {
-                navigator.vibrate([120, 60, 120]);
-              }
-              if (prefs.panelNotification && document.visibilityState === 'hidden') {
-                void showLocalBackgroundNotification(
-                  prefs.discreetMode ? 'Ludo Star' : incoming.senderName,
-                  prefs.discreetMode
-                    ? 'Your bonus turn is ready!'
-                    : !prefs.chatPreview
-                    ? incoming.type === 'text'
-                      ? 'New message (preview hidden)'
-                      : incoming.type === 'voice'
-                      ? 'Sent a voice message'
-                      : `Sent a ${incoming.type}`
-                    : incoming.type === 'text'
-                    ? incoming.text || 'New message'
-                    : incoming.type === 'voice'
-                    ? 'Sent a voice message'
-                    : `Sent a ${incoming.type} snap`,
-                  prefs.vibrationEnabled
-                );
+              if (initialMembersLoaded && prefs.notifEnabled) {
+                if (wasOnline === false && m.online && prefs.notifyOnline) {
+                  if (prefs.panelNotification && document.visibilityState === 'hidden') {
+                    void showLocalBackgroundNotification(
+                      prefs.discreetMode ? 'Ludo Star' : m.guestName,
+                      prefs.discreetMode ? 'Your match room is ready!' : 'Joined the chat online',
+                      prefs.vibrationEnabled
+                    );
+                  } else if (document.visibilityState === 'visible') {
+                    showChatAlert({
+                      id: `online-${m.guestId}-${now}`,
+                      kind: 'online',
+                      title: prefs.discreetMode ? 'Ludo Star' : m.guestName,
+                      body: prefs.discreetMode ? 'Friend joined match table!' : 'Came online now',
+                    });
+                  }
+                } else if (!wasTyping && isTypingNow && document.visibilityState === 'visible') {
+                  showChatAlert({
+                    id: `typing-${m.guestId}-${now}`,
+                    kind: 'typing',
+                    title: prefs.discreetMode ? 'Ludo Star' : m.guestName,
+                    body: prefs.discreetMode ? 'Table update...' : 'Is typing a message...',
+                  });
+                }
               }
             }
-          }
-        }
-        setMessages(list);
-      },
-      onError: () => {
-        // Keep cached UI intact on transient offline/network interruptions
-      },
-    });
 
-    // Optional best-effort WebSocket ONLY for live typing indicator (stops retrying if static host has no WS)
+            prevOnlineByMember.clear();
+            prevTypingByMember.clear();
+            for (const m of list) {
+              prevOnlineByMember.set(m.guestId, m.online);
+              prevTypingByMember.set(m.guestId, Boolean(m.typingUntilMs && m.typingUntilMs > now));
+            }
+            initialMembersLoaded = true;
+            setMembers(list);
+          },
+          onMessages: (list) => {
+            setConnected(true);
+            if (!initialMessagesLoaded) {
+              for (const m of list) knownMessageIds.add(m.id);
+              initialMessagesLoaded = true;
+              setMessages(list);
+              return;
+            }
+
+            const prefs = notifPrefsRef.current;
+            for (const incoming of list) {
+              if (knownMessageIds.has(incoming.id)) continue;
+              knownMessageIds.add(incoming.id);
+
+              if (incoming.senderId !== effectiveGuestId) {
+                setTypingUsers((prev) => {
+                  if (!prev[incoming.senderId]) return prev;
+                  const next = { ...prev };
+                  delete next[incoming.senderId];
+                  return next;
+                });
+
+                if (prefs.notifEnabled) {
+                  soundFX.playMessageChime();
+                  if (prefs.vibrationEnabled && typeof navigator !== 'undefined' && navigator.vibrate) {
+                    navigator.vibrate([120, 60, 120]);
+                  }
+                  if (prefs.panelNotification && document.visibilityState === 'hidden') {
+                    void showLocalBackgroundNotification(
+                      prefs.discreetMode ? 'Ludo Star' : incoming.senderName,
+                      prefs.discreetMode
+                        ? 'Your bonus turn is ready!'
+                        : !prefs.chatPreview
+                        ? incoming.type === 'text'
+                          ? 'New message (preview hidden)'
+                          : incoming.type === 'voice'
+                          ? 'Sent a voice message'
+                          : `Sent a ${incoming.type}`
+                        : incoming.type === 'text'
+                        ? incoming.text || 'New message'
+                        : incoming.type === 'voice'
+                        ? 'Sent a voice message'
+                        : `Sent a ${incoming.type} snap`,
+                      prefs.vibrationEnabled
+                    );
+                  }
+                }
+              }
+            }
+            setMessages(list);
+          },
+          onError: (err) => {
+            if (isFirestoreQuotaError(err)) {
+              markFirestoreQuotaCooldown();
+              unsubFirestore?.();
+              unsubFirestore = null;
+              if (canUseExpressFallback) {
+                setUsingServerFallback(true);
+                usingServerFallbackRef.current = true;
+              } else {
+                setConnected(false);
+                setMediaError(getFriendlyFirestoreErrorMessage(err));
+              }
+            }
+          },
+        },
+        { messageLimit: 50 }
+      );
+    }
+
+    // Best-effort WebSocket for live typing + full Express fallback sync when Firestore quota is exhausted
     let closedByUnmount = false;
     let wsOpenedOnce = false;
     let reconnectTimer: number | null = null;
+
+    const handleFallbackIncomingNotification = (incoming: ChatMessage) => {
+      if (incoming.senderId === effectiveGuestId) return;
+      const prefs = notifPrefsRef.current;
+      if (!prefs.notifEnabled) return;
+      soundFX.playMessageChime();
+      if (prefs.vibrationEnabled && typeof navigator !== 'undefined' && navigator.vibrate) {
+        navigator.vibrate([120, 60, 120]);
+      }
+      if (prefs.panelNotification && document.visibilityState === 'hidden') {
+        void showLocalBackgroundNotification(
+          prefs.discreetMode ? 'Ludo Star' : incoming.senderName,
+          prefs.discreetMode
+            ? 'Your bonus turn is ready!'
+            : !prefs.chatPreview
+            ? incoming.type === 'text'
+              ? 'New message (preview hidden)'
+              : incoming.type === 'voice'
+              ? 'Sent a voice message'
+              : `Sent a ${incoming.type}`
+            : incoming.type === 'text'
+            ? incoming.text || 'New message'
+            : incoming.type === 'voice'
+            ? 'Sent a voice message'
+            : `Sent a ${incoming.type} snap`,
+          prefs.vibrationEnabled
+        );
+      }
+    };
 
     const connectOptionalWs = () => {
       try {
@@ -1836,6 +2005,9 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
         ws.onopen = () => {
           wsOpenedOnce = true;
+          if (usingServerFallbackRef.current) {
+            setConnected(true);
+          }
           ws.send(
             JSON.stringify({
               type: 'chat:join',
@@ -1855,7 +2027,14 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           } catch {
             return;
           }
-          if (String(data.type || '') === 'chat:typing') {
+          const evtType = String(data.type || '');
+
+          if (evtType === 'chat:kicked' && String(data.targetGuestId || '') === effectiveGuestId) {
+            evictSelfFromRoom();
+            return;
+          }
+
+          if (evtType === 'chat:typing') {
             const typerId = String(data.guestId || '');
             if (typerId && typerId !== effectiveGuestId) {
               const typerName = String(data.guestName || 'Member');
@@ -1883,6 +2062,71 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 });
               }
             }
+            return;
+          }
+
+          if (!usingServerFallbackRef.current) return;
+
+          if (evtType === 'chat:sync') {
+            setConnected(true);
+            setVanishMode(Boolean(data.vanishMode));
+            if (typeof data.vanishTimerSec === 'number') {
+              setVanishTimerSec(data.vanishTimerSec);
+            }
+            if (Array.isArray(data.members)) {
+              setMembers(data.members as ChatMember[]);
+            }
+            if (Array.isArray(data.messages)) {
+              const synced = data.messages as ChatMessage[];
+              for (const m of synced) knownMessageIds.add(m.id);
+              initialMessagesLoaded = true;
+              setMessages(synced);
+            }
+          } else if (evtType === 'chat:presence' && Array.isArray(data.members)) {
+            setMembers(data.members as ChatMember[]);
+          } else if (evtType === 'chat:message' && data.message && typeof data.message === 'object') {
+            const incoming = data.message as ChatMessage;
+            if (!knownMessageIds.has(incoming.id)) {
+              knownMessageIds.add(incoming.id);
+              handleFallbackIncomingNotification(incoming);
+            }
+            setTypingUsers((prev) => {
+              if (!prev[incoming.senderId]) return prev;
+              const next = { ...prev };
+              delete next[incoming.senderId];
+              return next;
+            });
+            setMessages((prev) =>
+              prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
+            );
+          } else if (evtType === 'chat:seen_update' && Array.isArray(data.messageIds)) {
+            const ids = data.messageIds.map(String);
+            const viewerId = String(data.viewerId || '');
+            if (viewerId) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  ids.includes(m.id) && !m.seenBy.includes(viewerId)
+                    ? { ...m, seenBy: [...m.seenBy, viewerId] }
+                    : m
+                )
+              );
+            }
+          } else if (evtType === 'chat:vanished' && Array.isArray(data.messageIds)) {
+            const vanishedIds = new Set(data.messageIds.map(String));
+            setMessages((prev) => prev.filter((m) => !vanishedIds.has(m.id)));
+          } else if (evtType === 'chat:vanish_mode') {
+            setVanishMode(Boolean(data.enabled));
+            if (typeof data.vanishTimerSec === 'number') {
+              setVanishTimerSec(data.vanishTimerSec);
+            }
+            if (Array.isArray(data.vanishedIds) && data.vanishedIds.length > 0) {
+              const vanishedIds = new Set(data.vanishedIds.map(String));
+              setMessages((prev) => prev.filter((m) => !vanishedIds.has(m.id)));
+            }
+          } else if (evtType === 'chat:cleared') {
+            setMessages([]);
+            setReplyingTo(null);
+            setActiveSnap(null);
           }
         };
 
@@ -1896,19 +2140,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       }
     };
 
-    const hasDedicatedServer = !isNativeAndroid() || Boolean(getServerBaseUrl());
-    if (hasDedicatedServer) {
+    if (canUseExpressFallback) {
       connectOptionalWs();
     }
 
     const handleVisibility = () => {
       const visible = document.visibilityState === 'visible';
-      void updateCloudMemberPresence({
-        channelCode: roomCode,
-        guestId: effectiveGuestId,
-        guestName: guestNameRef.current.trim() || 'Guest',
-        online: visible,
-      });
+      if (!usingServerFallbackRef.current) {
+        void updateCloudMemberPresence({
+          channelCode: roomCode,
+          guestId: effectiveGuestId,
+          guestName: guestNameRef.current.trim() || 'Guest',
+          online: visible,
+        });
+      }
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
@@ -1930,15 +2175,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       Object.values(partnerTypingTimersRef.current).forEach((timerId) => clearTimeout(timerId));
       partnerTypingTimersRef.current = {};
 
-      unsubFirestore();
-      void updateCloudMemberPresence({
-        channelCode: roomCode,
-        guestId: effectiveGuestId,
-        guestName: guestNameRef.current.trim() || 'Guest',
-        online: false,
-      });
+      unsubFirestore?.();
+      unsubFirestore = null;
+      if (skipPresenceOfflineRoomRef.current === roomCode) {
+        skipPresenceOfflineRoomRef.current = null;
+      } else if (!usingServerFallbackRef.current) {
+        void updateCloudMemberPresence({
+          channelCode: roomCode,
+          guestId: effectiveGuestId,
+          guestName: guestNameRef.current.trim() || 'Guest',
+          online: false,
+        });
+      }
 
-      if (vanishModeRef.current) {
+      if (vanishModeRef.current && !usingServerFallbackRef.current) {
         const seenVanished = messagesRef.current.filter((m) => m.vanish && m.seenBy.length > 1);
         deleteVanishedMessagesAndMedia(roomCode, seenVanished);
       }
@@ -1946,7 +2196,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [joinedRoom, roomCode, effectiveGuestId]);
+  }, [joinedRoom, roomCode, effectiveGuestId, usingServerFallback, canUseExpressFallback]);
 
   // Mark incoming messages as seen & auto-vanish seen vanish-mode texts after configured timer
   useEffect(() => {
@@ -1955,7 +2205,18 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       (m) => m.senderId !== effectiveGuestId && !m.seenBy.includes(effectiveGuestId)
     );
     if (unseen.length > 0) {
-      void markCloudMessagesSeen(roomCode, unseen, effectiveGuestId);
+      if (usingServerFallbackRef.current) {
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'chat:seen',
+              messageIds: unseen.map((m) => m.id),
+            })
+          );
+        }
+      } else {
+        void markCloudMessagesSeen(roomCode, unseen, effectiveGuestId);
+      }
     }
 
     const seenVanishTexts = messages.filter(
@@ -1963,7 +2224,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     );
     if (seenVanishTexts.length > 0 && vanishTimerSec > 0) {
       const t = window.setTimeout(() => {
-        deleteVanishedMessagesAndMedia(roomCode, seenVanishTexts);
+        if (usingServerFallbackRef.current) {
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: 'chat:sweep_vanish' }));
+          }
+        } else {
+          deleteVanishedMessagesAndMedia(roomCode, seenVanishTexts);
+        }
       }, vanishTimerSec * 1000);
       return () => clearTimeout(t);
     }
@@ -1991,11 +2258,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       typingTimeoutRef.current = null;
     }
     lastCloudTypingSentRef.current = 0;
-    void updateCloudMemberTyping({
-      channelCode: roomCode,
-      guestId: effectiveGuestId,
-      isTyping: false,
-    });
+    if (!usingServerFallbackRef.current) {
+      void updateCloudMemberTyping({
+        channelCode: roomCode,
+        guestId: effectiveGuestId,
+        isTyping: false,
+      });
+    }
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'chat:typing', isTyping: false }));
     }
@@ -2015,14 +2284,22 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
     setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
 
-    try {
-      await saveCloudMessage({ channelCode: roomCode, message: msg });
-    } catch (err) {
-      setMediaError(err instanceof Error ? err.message : 'Could not save message to cloud.');
+    if (!usingServerFallbackRef.current) {
+      try {
+        await saveCloudMessage({ channelCode: roomCode, message: msg });
+      } catch (err) {
+        if (isFirestoreQuotaError(err) && canUseExpressFallback) {
+          markFirestoreQuotaCooldown();
+          setUsingServerFallback(true);
+          usingServerFallbackRef.current = true;
+        } else {
+          setMediaError(getFriendlyFirestoreErrorMessage(err, 'Could not save message to cloud.'));
+        }
+      }
     }
 
-    // Best-effort server push trigger (skip in standalone APK without external backend URL)
-    if (!isNativeAndroid() || getServerBaseUrl()) {
+    // Best-effort server delivery & push trigger (authoritative in fallback mode)
+    if (canUseExpressFallback) {
       void fetch(getApiUrl('/api/chat/message'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2033,6 +2310,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           id: msgId,
           kind: 'text',
           text: trimmed,
+          ...(replyTarget ? { replyTo: replyTarget } : {}),
           vanish: vanishMode,
         }),
       }).catch(() => {});
@@ -2052,7 +2330,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     }
 
     const now = Date.now();
-    if (roomCode) {
+    if (roomCode && !usingServerFallbackRef.current) {
       if (!active) {
         lastCloudTypingSentRef.current = 0;
         void updateCloudMemberTyping({
@@ -2060,7 +2338,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           guestId: effectiveGuestId,
           isTyping: false,
         });
-      } else if (now - lastCloudTypingSentRef.current >= 2200) {
+      } else if (now - lastCloudTypingSentRef.current >= 4500) {
         lastCloudTypingSentRef.current = now;
         void updateCloudMemberTyping({
           channelCode: roomCode,
@@ -2074,7 +2352,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: 'chat:typing', isTyping: false }));
       }
-      if (roomCode) {
+      if (roomCode && !usingServerFallbackRef.current) {
         lastCloudTypingSentRef.current = 0;
         void updateCloudMemberTyping({
           channelCode: roomCode,
@@ -2109,8 +2387,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       let uploaded: { mediaId: string; mediaUrl: string; mimeType: string } | null = null;
 
-      // Prefer Cloud Firestore first for all <= 10.5MB media so Web & Android APK both decode/play from anywhere
-      if (uploadBlob.size <= MAX_FIRESTORE_MEDIA_BYTES) {
+      // Prefer Cloud Firestore first for <= 14.5MB media unless already in server fallback mode
+      if (!usingServerFallbackRef.current && uploadBlob.size <= MAX_FIRESTORE_MEDIA_BYTES) {
         try {
           uploaded = await uploadMediaToCloud({
             channelCode: roomCode,
@@ -2119,15 +2397,22 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             mimeType: cleanMime,
           });
         } catch (cloudErr) {
+          if (isFirestoreQuotaError(cloudErr)) {
+            markFirestoreQuotaCooldown();
+            if (canUseExpressFallback) {
+              setUsingServerFallback(true);
+              usingServerFallbackRef.current = true;
+            }
+          }
           // Fall back to Express server upload only when backend server is available
-          if (isNativeAndroid() && !getServerBaseUrl()) {
+          if (!canUseExpressFallback) {
             throw cloudErr;
           }
         }
       }
 
-      // Express binary upload for >10.5MB files or when cloud fallback is needed, always storing absolute URL when possible
-      if (!uploaded && (!isNativeAndroid() || getServerBaseUrl())) {
+      // Express binary upload for >14.5MB files or when in server fallback mode
+      if (!uploaded && canUseExpressFallback) {
         try {
           const res = await fetch(
             getApiUrl(
@@ -2207,10 +2492,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       };
 
       setMessages((prev) => (prev.some((m) => m.id === chatMsg.id) ? prev : [...prev, chatMsg]));
-      await saveCloudMessage({ channelCode: roomCode, message: chatMsg });
+      if (!usingServerFallbackRef.current) {
+        await saveCloudMessage({ channelCode: roomCode, message: chatMsg }).catch((err) => {
+          if (isFirestoreQuotaError(err) && canUseExpressFallback) {
+            markFirestoreQuotaCooldown();
+            setUsingServerFallback(true);
+            usingServerFallbackRef.current = true;
+            return;
+          }
+          throw err;
+        });
+      }
 
-      // Best-effort push notification trigger (skip in standalone APK without external backend URL)
-      if (!isNativeAndroid() || getServerBaseUrl()) {
+      // Best-effort delivery & push notification trigger (authoritative in fallback mode)
+      if (canUseExpressFallback) {
         void fetch(getApiUrl('/api/chat/message'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2225,12 +2520,13 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             mimeType: uploaded.mimeType,
             caption: payload.caption,
             durationSec: payload.durationSec,
+            ...(replyTarget ? { replyTo: replyTarget } : {}),
             vanish: payload.vanish,
           }),
         }).catch(() => {});
       }
     },
-    [roomCode, effectiveGuestId]
+    [roomCode, effectiveGuestId, canUseExpressFallback]
   );
 
   const openGalleryPicker = () => {
@@ -2496,9 +2792,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setActiveSnap(null);
     if (closing && closing.vanish && closing.senderId !== effectiveGuestId && roomCode) {
       setMessages((prev) => prev.filter((m) => m.id !== closing.id));
-      void deleteCloudMessages(roomCode, [closing.id]);
-      if (closing.mediaId && isFirestoreMediaUrl(closing.mediaUrl)) {
-        void deleteSingleCloudMedia(roomCode, closing.mediaId);
+      if (usingServerFallbackRef.current) {
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'chat:snap_viewed', messageId: closing.id }));
+        }
+      } else {
+        void deleteCloudMessages(roomCode, [closing.id]);
+        if (closing.mediaId && isFirestoreMediaUrl(closing.mediaUrl)) {
+          void deleteSingleCloudMedia(roomCode, closing.mediaId);
+        }
       }
     }
   };
@@ -2507,6 +2809,18 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setVanishMode(enabled);
     setVanishTimerSec(timerSec);
     if (!roomCode) return;
+    if (usingServerFallbackRef.current) {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'chat:vanish_mode',
+            enabled,
+            vanishTimerSec: timerSec,
+          })
+        );
+      }
+      return;
+    }
     void updateCloudVanishConfig({
       channelCode: roomCode,
       vanishMode: enabled,
@@ -2526,6 +2840,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setActiveSnap(null);
     if (!roomCode) return;
 
+    if (usingServerFallbackRef.current) {
+      await fetch(getApiUrl('/api/chat/clear'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomCode, guestId: effectiveGuestId }),
+      }).catch(() => {});
+      return;
+    }
+
     // Clean up any Firestore-hosted media chunks associated with deleted messages
     await Promise.all(
       snapshotMsgs
@@ -2543,12 +2866,18 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setJoinNickname(cleaned);
     guestNameRef.current = cleaned;
     if (roomCode) {
-      await updateCloudMemberPresence({
-        channelCode: roomCode,
-        guestId: effectiveGuestId,
-        guestName: cleaned,
-        online: true,
-      });
+      if (usingServerFallbackRef.current) {
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'chat:rename', guestName: cleaned }));
+        }
+      } else {
+        await updateCloudMemberPresence({
+          channelCode: roomCode,
+          guestId: effectiveGuestId,
+          guestName: cleaned,
+          online: true,
+        });
+      }
     }
     setNicknameSavedMsg('Nickname updated!');
     if (nicknameTimerRef.current !== null) {
@@ -2646,12 +2975,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setJoinError(null);
     setJoiningChannel(true);
     try {
-      const info = await checkCloudChannelCapacity(code, effectiveGuestId);
-      if (info.isFull) {
-        setJoinError(
-          `Channel ${code} is full (${info.memberCount}/${info.maxMembers} people). Leave or try another code.`
-        );
-        setChannelCounts((prev) => ({ ...prev, [code]: info }));
+      if (isFirestoreQuotaCooldownActive() && canUseExpressFallback) {
+        await joinViaExpressFallback(code, chosenName, vanishTimerSec);
         return;
       }
 
@@ -2662,6 +2987,16 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         vanishTimerSec,
       });
 
+      setUsingServerFallback(false);
+      usingServerFallbackRef.current = false;
+      setChannelCounts((prev) => ({
+        ...prev,
+        [joined.channelCode]: {
+          memberCount: joined.memberIds.length,
+          maxMembers: MAX_CHANNEL_MEMBERS,
+          isFull: false,
+        },
+      }));
       setGuestName(chosenName);
       setJoinNickname(chosenName);
       guestNameRef.current = chosenName;
@@ -2674,20 +3009,23 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       setVanishTimerSec(joined.vanishTimerSec);
       setJoinedRoom(true);
     } catch (err) {
-      let msg = 'Could not join channel.';
-      if (err instanceof Error) {
-        if (err.message.startsWith('{')) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+        if (canUseExpressFallback) {
           try {
-            const parsed = JSON.parse(err.message) as { error?: string };
-            msg = parsed.error || msg;
-          } catch {
-            msg = err.message;
+            await joinViaExpressFallback(code, chosenName, vanishTimerSec);
+            return;
+          } catch (fallbackErr) {
+            setJoinError(
+              fallbackErr instanceof Error
+                ? fallbackErr.message
+                : getFriendlyFirestoreErrorMessage(err, 'Could not join channel.')
+            );
+            return;
           }
-        } else {
-          msg = err.message;
         }
       }
-      setJoinError(msg);
+      setJoinError(getFriendlyFirestoreErrorMessage(err, 'Could not join channel.'));
     } finally {
       setJoiningChannel(false);
     }
@@ -2696,10 +3034,17 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const handleLeaveChannel = async (targetCode?: string) => {
     const codeToLeave = normalizeChannelCode(targetCode || roomCode);
     const isLeavingActive = !targetCode || codeToLeave === roomCode;
+    const wasFallback = usingServerFallbackRef.current;
     setShowLeaveModal(false);
     setShowSettingsModal(false);
+    setKickTarget(null);
 
     if (isLeavingActive) {
+      if (codeToLeave) {
+        skipPresenceOfflineRoomRef.current = codeToLeave;
+      }
+      setUsingServerFallback(false);
+      usingServerFallbackRef.current = false;
       setJoinedRoom(false);
       setRoomCode('');
       setRoomCodeInput('');
@@ -2712,7 +3057,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     }
 
     if (codeToLeave) {
-      await leaveCloudChannel({ guestId: effectiveGuestId, channelCode: codeToLeave }).catch(() => {});
+      if (wasFallback && canUseExpressFallback) {
+        await fetch(getApiUrl('/api/chat/leave'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomCode: codeToLeave, guestId: effectiveGuestId }),
+        }).catch(() => {});
+      } else {
+        await leaveCloudChannel({ guestId: effectiveGuestId, channelCode: codeToLeave }).catch(() => {});
+      }
       setSavedChannels((prev) => prev.filter((c) => c !== codeToLeave));
       setChannelCounts((prev) => {
         if (!prev[codeToLeave]) return prev;
@@ -2720,6 +3073,41 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         delete next[codeToLeave];
         return next;
       });
+    }
+  };
+
+  const handleKickMember = async (target: ChatMember) => {
+    if (!roomCode || target.guestId === effectiveGuestId || kickingMemberId) return;
+    setKickingMemberId(target.guestId);
+    setKickTarget(null);
+    try {
+      if (usingServerFallbackRef.current && canUseExpressFallback) {
+        const res = await fetch(getApiUrl('/api/chat/kick'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomCode, targetGuestId: target.guestId }),
+        });
+        if (!res.ok) {
+          throw new Error('Could not kick member. Try again.');
+        }
+      } else {
+        await kickCloudMember({
+          channelCode: roomCode,
+          targetGuestId: target.guestId,
+        });
+      }
+      setMembers((prev) => prev.filter((m) => m.guestId !== target.guestId));
+      setTypingUsers((prev) => {
+        if (!prev[target.guestId]) return prev;
+        const next = { ...prev };
+        delete next[target.guestId];
+        return next;
+      });
+      showDownloadNotice(`${target.guestName} kicked from ${roomCode}.`);
+    } catch (err) {
+      showDownloadNotice(getFriendlyFirestoreErrorMessage(err, 'Could not kick member. Try again.'), true);
+    } finally {
+      setKickingMemberId(null);
     }
   };
 
@@ -3081,6 +3469,19 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   <span className={m.online ? 'text-emerald-400' : 'text-slate-400'}>
                     {m.online ? 'Online' : seenTs ? formatTime(seenTs) : 'Offline'}
                   </span>
+                  {!isSelf && (
+                    <button
+                      type="button"
+                      disabled={kickingMemberId === m.guestId}
+                      onClick={() => setKickTarget(m)}
+                      aria-label={`Kick ${m.guestName}`}
+                      title={`Kick ${m.guestName} from group`}
+                      className="ml-0.5 px-1.5 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 flex items-center gap-0.5 text-[10px] font-semibold transition disabled:opacity-50"
+                    >
+                      <UserX className="w-2.5 h-2.5" />
+                      <span>Kick</span>
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -4362,6 +4763,55 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 </>
               )}
 
+              {/* Group Members & Kick Controls */}
+              <div className="p-3 rounded-xl bg-[#161616] border border-white/10 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white flex items-center gap-2">
+                    <Users className="w-4 h-4 text-emerald-400" />
+                    <span>Group Members</span>
+                  </span>
+                  <span className="text-[11px] font-mono-num text-slate-400">
+                    {members.length}/{MAX_CHANNEL_MEMBERS}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {members.map((m) => {
+                    const isSelf = m.guestId === effectiveGuestId;
+                    return (
+                      <div
+                        key={m.guestId}
+                        className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-black/40 border border-white/5"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              m.online ? 'bg-emerald-400' : 'bg-zinc-500'
+                            }`}
+                          />
+                          <span className="text-xs font-medium text-white truncate">
+                            {isSelf ? `${guestName || 'You'} (You)` : m.guestName}
+                          </span>
+                        </div>
+                        {!isSelf && (
+                          <button
+                            type="button"
+                            disabled={kickingMemberId === m.guestId}
+                            onClick={() => {
+                              setShowSettingsModal(false);
+                              setKickTarget(m);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/35 text-[11px] font-bold text-rose-200 flex items-center gap-1 shrink-0 disabled:opacity-50"
+                          >
+                            <UserX className="w-3 h-3" />
+                            <span>Kick</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
               <button
                 type="button"
                 onClick={() => {
@@ -4410,6 +4860,42 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   <span>Leave This Channel</span>
                 </span>
                 <span className="font-mono-num text-rose-300/80">{roomCode}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Kick Member Confirmation Modal */}
+      {kickTarget && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-xs rounded-3xl bg-[#0d0d0d] border border-rose-500/35 p-5 space-y-4 shadow-2xl text-center">
+            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-500/35 text-rose-400 flex items-center justify-center mx-auto">
+              <UserX className="w-6 h-6" />
+            </div>
+            <div>
+              <h3 className="font-display font-bold text-lg text-white">
+                Kick {kickTarget.guestName}?
+              </h3>
+              <p className="text-xs text-slate-300 mt-1">
+                Remove {kickTarget.guestName} from channel{' '}
+                <strong className="text-white font-mono-num">{roomCode}</strong> and free their slot.
+              </p>
+            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setKickTarget(null)}
+                className="flex-1 h-11 rounded-xl bg-white/10 hover:bg-white/15 font-display font-bold text-xs text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleKickMember(kickTarget)}
+                className="flex-1 h-11 rounded-xl bg-rose-600 hover:bg-rose-500 font-display font-bold text-xs text-white shadow-lg"
+              >
+                Kick
               </button>
             </div>
           </div>
